@@ -322,6 +322,16 @@ pub mod vk {
         quilt_image: vk::Image,
         quilt_memory: vk::DeviceMemory,
         quilt_view: vk::ImageView,
+        quilt_w: u32,
+        quilt_h: u32,
+        // Persistent, permanently-mapped staging buffer. set_quilt memcpys
+        // into it and the next draw records the buffer-to-image copy, so a
+        // same-size frame costs one memcpy and zero allocations.
+        staging_buffer: vk::Buffer,
+        staging_memory: vk::DeviceMemory,
+        staging_ptr: *mut u8,
+        staging_capacity: u64,
+        upload_pending: bool,
         cmd_pool: vk::CommandPool,
         cmd: vk::CommandBuffer,
         sem_acquire: vk::Semaphore,
@@ -448,10 +458,13 @@ pub mod vk {
                 )
                 .map_err(|e| e.to_string())?[0];
 
-            // Quilt texture.
-            let (quilt_image, quilt_memory, quilt_view) = upload_texture(
-                &instance, phys, &device, queue, cmd_pool, quilt_w, quilt_h, quilt_rgba,
-            )?;
+            // Quilt texture + persistent staging; the first draw records
+            // the actual upload.
+            let (quilt_image, quilt_memory, quilt_view) =
+                create_quilt_image(&instance, phys, &device, quilt_w, quilt_h)?;
+            let (staging_buffer, staging_memory, staging_ptr, staging_capacity) =
+                create_staging(&instance, phys, &device, quilt_rgba.len() as u64)?;
+            std::ptr::copy_nonoverlapping(quilt_rgba.as_ptr(), staging_ptr, quilt_rgba.len());
             let sampler = device
                 .create_sampler(
                     &vk::SamplerCreateInfo::default()
@@ -548,6 +561,13 @@ pub mod vk {
                 quilt_image,
                 quilt_memory,
                 quilt_view,
+                quilt_w,
+                quilt_h,
+                staging_buffer,
+                staging_memory,
+                staging_ptr,
+                staging_capacity,
+                upload_pending: true,
                 cmd_pool,
                 cmd,
                 sem_acquire,
@@ -616,8 +636,15 @@ pub mod vk {
             Ok(())
         }
 
-        /// Replace the quilt texture (size may change) and the push
-        /// constants that describe its layout.
+        /// Replace the quilt pixels and the push constants that describe
+        /// their layout. Same-size frames go straight into the persistent
+        /// staging buffer (one memcpy, no allocation, no stall); the GPU
+        /// copy is recorded by the next draw. Only a size change rebuilds
+        /// the image.
+        ///
+        /// Overwriting the staging buffer here is safe because draw() waits
+        /// its submit fence before returning - by the time the caller gets
+        /// control back, the GPU is done reading it.
         pub unsafe fn set_quilt(
             &mut self,
             w: u32,
@@ -625,28 +652,44 @@ pub mod vk {
             rgba: &[u8],
             pc: Pc,
         ) -> Result<(), String> {
-            self.device.device_wait_idle().ok();
-            self.device.destroy_image_view(self.quilt_view, None);
-            self.device.destroy_image(self.quilt_image, None);
-            self.device.free_memory(self.quilt_memory, None);
-            let (img, mem, view) = upload_texture(
-                &self.instance, self.phys, &self.device, self.queue, self.cmd_pool, w, h, rgba,
-            )?;
-            self.quilt_image = img;
-            self.quilt_memory = mem;
-            self.quilt_view = view;
-            let image_info = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(self.dset)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&image_info)],
-                &[],
-            );
+            let size = rgba.len() as u64;
+            debug_assert_eq!(size, w as u64 * h as u64 * 4);
+            if (w, h) != (self.quilt_w, self.quilt_h) {
+                self.device.device_wait_idle().ok();
+                self.device.destroy_image_view(self.quilt_view, None);
+                self.device.destroy_image(self.quilt_image, None);
+                self.device.free_memory(self.quilt_memory, None);
+                let (img, mem, view) =
+                    create_quilt_image(&self.instance, self.phys, &self.device, w, h)?;
+                self.quilt_image = img;
+                self.quilt_memory = mem;
+                self.quilt_view = view;
+                (self.quilt_w, self.quilt_h) = (w, h);
+                if size > self.staging_capacity {
+                    self.device.destroy_buffer(self.staging_buffer, None);
+                    self.device.free_memory(self.staging_memory, None);
+                    let (buf, mem, ptr, cap) =
+                        create_staging(&self.instance, self.phys, &self.device, size)?;
+                    self.staging_buffer = buf;
+                    self.staging_memory = mem;
+                    self.staging_ptr = ptr;
+                    self.staging_capacity = cap;
+                }
+                let image_info = [vk::DescriptorImageInfo::default()
+                    .sampler(self.sampler)
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.dset)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&image_info)],
+                    &[],
+                );
+            }
+            std::ptr::copy_nonoverlapping(rgba.as_ptr(), self.staging_ptr, rgba.len());
+            self.upload_pending = true;
             self.pc = pc;
             Ok(())
         }
@@ -680,6 +723,53 @@ pub mod vk {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| e.to_string())?;
+
+            // Flush a staged quilt update in the same submission as the
+            // draw that samples it - one queue trip per frame, no idle
+            // waits. UNDEFINED as the old layout is fine: the copy
+            // overwrites the whole image.
+            if self.upload_pending {
+                barrier2(
+                    d,
+                    cmd,
+                    self.quilt_image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    vk::AccessFlags2::empty(),
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                );
+                d.cmd_copy_buffer_to_image(
+                    cmd,
+                    self.staging_buffer,
+                    self.quilt_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: self.quilt_w,
+                            height: self.quilt_h,
+                            depth: 1,
+                        })],
+                );
+                barrier2(
+                    d,
+                    cmd,
+                    self.quilt_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                );
+                self.upload_pending = false;
+            }
 
             barrier2(
                 d,
@@ -814,6 +904,8 @@ pub mod vk {
             d.destroy_image_view(self.quilt_view, None);
             d.destroy_image(self.quilt_image, None);
             d.free_memory(self.quilt_memory, None);
+            d.destroy_buffer(self.staging_buffer, None);
+            d.free_memory(self.staging_memory, None);
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_device(None);
             self.surface_loader.destroy_surface(self.surface, None);
@@ -868,17 +960,14 @@ pub mod vk {
         })
     }
 
-    /// Create an R8G8B8A8_UNORM texture and fill it from `rgba` via a
-    /// one-shot staging copy.
-    unsafe fn upload_texture(
+    /// Create an R8G8B8A8_UNORM sampled texture (contents undefined until
+    /// the first staged upload).
+    unsafe fn create_quilt_image(
         instance: &ash::Instance,
         phys: vk::PhysicalDevice,
         d: &ash::Device,
-        queue: vk::Queue,
-        pool: vk::CommandPool,
         w: u32,
         h: u32,
-        rgba: &[u8],
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
         let image = d
             .create_image(
@@ -907,100 +996,6 @@ pub mod vk {
             .map_err(|e| e.to_string())?;
         d.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
 
-        // Staging buffer.
-        let buffer = d
-            .create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(rgba.len() as u64)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        let breq = d.get_buffer_memory_requirements(buffer);
-        let btype = find_memory_type(
-            instance,
-            phys,
-            breq.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )
-        .ok_or("no host-visible memory type")?;
-        let bmem = d
-            .allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(breq.size)
-                    .memory_type_index(btype),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        d.bind_buffer_memory(buffer, bmem, 0).map_err(|e| e.to_string())?;
-        let ptr = d
-            .map_memory(bmem, 0, rgba.len() as u64, vk::MemoryMapFlags::empty())
-            .map_err(|e| e.to_string())?;
-        std::ptr::copy_nonoverlapping(rgba.as_ptr(), ptr as *mut u8, rgba.len());
-        d.unmap_memory(bmem);
-
-        // One-shot copy.
-        let cmd = d
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .command_buffer_count(1),
-            )
-            .map_err(|e| e.to_string())?[0];
-        d.begin_command_buffer(
-            cmd,
-            &vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-        )
-        .map_err(|e| e.to_string())?;
-        barrier2(
-            d,
-            cmd,
-            image,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags2::TOP_OF_PIPE,
-            vk::AccessFlags2::empty(),
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        );
-        d.cmd_copy_buffer_to_image(
-            cmd,
-            buffer,
-            image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })],
-        );
-        barrier2(
-            d,
-            cmd,
-            image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER,
-            vk::AccessFlags2::SHADER_READ,
-        );
-        d.end_command_buffer(cmd).map_err(|e| e.to_string())?;
-        let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
-        d.queue_submit2(
-            queue,
-            &[vk::SubmitInfo2::default().command_buffer_infos(&cmds)],
-            vk::Fence::null(),
-        )
-        .map_err(|e| e.to_string())?;
-        d.queue_wait_idle(queue).ok();
-        d.free_command_buffers(pool, &[cmd]);
-        d.destroy_buffer(buffer, None);
-        d.free_memory(bmem, None);
-
         let view = d
             .create_image_view(
                 &vk::ImageViewCreateInfo::default()
@@ -1012,6 +1007,45 @@ pub mod vk {
             )
             .map_err(|e| e.to_string())?;
         Ok((image, memory, view))
+    }
+
+    /// Host-visible transfer-source buffer, mapped for the renderer's
+    /// lifetime. Returns (buffer, memory, mapped pointer, capacity).
+    unsafe fn create_staging(
+        instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        d: &ash::Device,
+        size: u64,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8, u64), String> {
+        let buffer = d
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let req = d.get_buffer_memory_requirements(buffer);
+        let mem_type = find_memory_type(
+            instance,
+            phys,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .ok_or("no host-visible memory type")?;
+        let memory = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        d.bind_buffer_memory(buffer, memory, 0).map_err(|e| e.to_string())?;
+        let ptr = d
+            .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
+            .map_err(|e| e.to_string())?;
+        Ok((buffer, memory, ptr as *mut u8, size))
     }
 
     unsafe fn create_pipeline(

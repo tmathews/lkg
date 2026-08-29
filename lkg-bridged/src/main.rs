@@ -8,9 +8,12 @@
 //!
 //! Protocol reference: captured from Bridge 2.6.3 (see the repo README).
 
+use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use lkg_bridged::shm::ShmStream;
 use lkg_core::{Calibration, QuiltLayout};
 use lkg_display::{push_constants, vk, Pc, Platform, DEFAULT_CALIBRATION};
 
@@ -18,10 +21,27 @@ const SOCKET_URL: &str = "ipc:///tmp/holoplay-driver.ipc";
 
 /// A quilt handed from the protocol thread to the render loop.
 struct Job {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+    frame: Frame,
     pc: Pc,
+}
+
+enum Frame {
+    /// Pixels decoded from a BMP `show` (or a synthetic wipe).
+    Owned { width: u32, height: u32, rgba: Vec<u8> },
+    /// A live stream: the render loop reads the newest complete frame
+    /// straight out of the mapping (see the shm module for the protocol).
+    Shm(Arc<ShmStream>),
+}
+
+/// Per-connection state the protocol thread keeps across requests.
+#[derive(Default)]
+struct ServeState {
+    /// Streams by client-supplied name. Cleared on hide/wipe; a client
+    /// changing geometry must use a fresh name (the mapping is fixed).
+    streams: HashMap<String, Arc<ShmStream>>,
+    /// Last announced BMP quilt shape, to log geometry changes once
+    /// instead of once per frame.
+    last_banner: Option<(u32, u32, u32, u32)>,
 }
 
 fn main() {
@@ -166,6 +186,9 @@ fn main() {
     }
 
     // Event loop: wake on Wayland events or on a new quilt.
+    let mut stat_frames = 0u32;
+    let mut stat_busy = Duration::ZERO;
+    let mut stat_since = Instant::now();
     loop {
         platform.conn.flush().ok();
         let guard = platform.conn.prepare_read();
@@ -210,11 +233,43 @@ fn main() {
             let mut buf = [0u8; 64];
             while unsafe { libc::read(pipe_r, buf.as_mut_ptr() as *mut _, 64) } > 0 {}
             if let Some(job) = slot.lock().unwrap().take() {
-                unsafe {
-                    renderer
-                        .set_quilt(job.width, job.height, &job.rgba, job.pc)
-                        .expect("set_quilt");
-                    renderer.draw().expect("draw");
+                let t0 = Instant::now();
+                match &job.frame {
+                    Frame::Owned { width, height, rgba } => unsafe {
+                        renderer.set_quilt(*width, *height, rgba, job.pc).expect("set_quilt");
+                    },
+                    Frame::Shm(stream) => {
+                        // Latest complete frame wins; anything older is
+                        // skipped. consumed is published as soon as the
+                        // pixels are in staging, freeing the ring slot.
+                        let seq = stream.ready();
+                        if seq == 0 {
+                            continue;
+                        }
+                        let h = &stream.header;
+                        let pixels = unsafe { stream.frame(seq) };
+                        unsafe {
+                            renderer.set_quilt(h.width, h.height, pixels, job.pc).expect("set_quilt");
+                        }
+                        stream.set_consumed(seq);
+                    }
+                }
+                unsafe { renderer.draw().expect("draw") };
+                stat_frames += 1;
+                stat_busy += t0.elapsed();
+                let elapsed = stat_since.elapsed();
+                if elapsed >= Duration::from_secs(1) {
+                    // Only worth a line when frames are actually streaming.
+                    if stat_frames > 2 {
+                        println!(
+                            "live: {:.1} fps, {:.1} ms/frame upload+draw",
+                            stat_frames as f64 / elapsed.as_secs_f64(),
+                            stat_busy.as_secs_f64() * 1e3 / stat_frames as f64,
+                        );
+                    }
+                    stat_frames = 0;
+                    stat_busy = Duration::ZERO;
+                    stat_since = Instant::now();
                 }
             }
         }
@@ -276,6 +331,7 @@ fn serve(
     }
     let _ = ready.send(Ok(()));
     let ok = cbor_encode(&serde_json::json!({"error": 0}));
+    let mut state = ServeState::default();
     loop {
         let msg = match socket.recv() {
             Ok(m) => m,
@@ -284,10 +340,11 @@ fn serve(
                 continue;
             }
         };
-        let reply = handle(&msg, &slot, pipe_w, &reply_template, &derived, shader_flags).unwrap_or_else(|e| {
-            eprintln!("bad request: {e}");
-            ok.clone()
-        });
+        let reply = handle(&msg, &slot, pipe_w, &reply_template, &derived, shader_flags, &mut state)
+            .unwrap_or_else(|e| {
+                eprintln!("bad request: {e}");
+                ok.clone()
+            });
         let mut m = nng::Message::new();
         m.push_back(&reply);
         // The client may have already moved on (`show` is fire-and-forget
@@ -296,6 +353,7 @@ fn serve(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle(
     raw: &[u8],
     slot: &Arc<Mutex<Option<Job>>>,
@@ -303,6 +361,7 @@ fn handle(
     reply_template: &serde_json::Value,
     derived: &lkg_core::Derived,
     shader_flags: u32,
+    state: &mut ServeState,
 ) -> Result<Vec<u8>, String> {
     use ciborium::Value;
     let msg: Value = ciborium::from_reader(raw).map_err(|e| format!("cbor: {e}"))?;
@@ -343,6 +402,44 @@ fn handle(
                     v.as_integer().and_then(|i| u32::try_from(i).ok()).or_else(|| v.as_float().map(|f| f as u32))
                 })
             };
+            // Live path (our extension, see the shm module): settings name
+            // a shared-memory stream instead of carrying bindata. The
+            // first show registers the stream, every one is a nudge.
+            let shm_name = settings.and_then(|m| {
+                m.iter()
+                    .find(|(k, _)| k.as_text() == Some("shm"))
+                    .and_then(|(_, v)| v.as_text().map(String::from))
+            });
+            if let Some(name) = shm_name {
+                let stream = match state.streams.get(&name) {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = Arc::new(ShmStream::open(&name)?);
+                        let h = &s.header;
+                        println!(
+                            "live stream {name:?}: {}x{} quilt, {}x{} = {} views, {} ring buffers",
+                            h.width, h.height, h.vx, h.vy, h.vx * h.vy, h.nbuf,
+                        );
+                        state.streams.insert(name, s.clone());
+                        s
+                    }
+                };
+                let h = &stream.header;
+                let layout = QuiltLayout {
+                    columns: h.vx,
+                    rows: h.vy,
+                    view_width: h.width / h.vx,
+                    view_height: h.height / h.vy,
+                };
+                let mut pc = push_constants(derived, &layout);
+                if h.invert != 0 {
+                    pc.flags |= 128;
+                }
+                pc.flags |= shader_flags;
+                *slot.lock().unwrap() = Some(Job { frame: Frame::Shm(stream), pc });
+                unsafe { libc::write(pipe_w, [1u8].as_ptr() as *const _, 1) };
+                return Ok(cbor_encode(&serde_json::json!({"error": 0})));
+            }
             let vx = get_int("vx").ok_or("no vx")?;
             let vy = get_int("vy").ok_or("no vy")?;
             let invert = get_int("invert").unwrap_or(0);
@@ -361,17 +458,24 @@ fn handle(
                 pc.flags |= 128; // client asks for the reflected view order
             }
             pc.flags |= shader_flags;
-            println!("show: {bw}x{bh} quilt, {vx}x{vy} = {} views", vx * vy);
-            *slot.lock().unwrap() = Some(Job { width: bw, height: bh, rgba, pc });
+            if state.last_banner != Some((bw, bh, vx, vy)) {
+                println!("show: {bw}x{bh} quilt, {vx}x{vy} = {} views", vx * vy);
+                state.last_banner = Some((bw, bh, vx, vy));
+            }
+            *slot.lock().unwrap() =
+                Some(Job { frame: Frame::Owned { width: bw, height: bh, rgba }, pc });
             unsafe { libc::write(pipe_w, [1u8].as_ptr() as *const _, 1) };
             Ok(cbor_encode(&serde_json::json!({"error": 0})))
         }
         "hide" | "wipe" => {
+            // Also the moment live streams end; a client restarting with
+            // different geometry must use a fresh name anyway, so drop
+            // every mapping here.
+            state.streams.clear();
+            state.last_banner = None;
             let layout = QuiltLayout { columns: 1, rows: 1, view_width: 1, view_height: 1 };
             *slot.lock().unwrap() = Some(Job {
-                width: 1,
-                height: 1,
-                rgba: vec![0, 0, 0, 255],
+                frame: Frame::Owned { width: 1, height: 1, rgba: vec![0, 0, 0, 255] },
                 pc: push_constants(derived, &layout),
             });
             unsafe { libc::write(pipe_w, [1u8].as_ptr() as *const _, 1) };
@@ -419,6 +523,165 @@ fn decode_bmp(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         }
     }
     Ok((width, height, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciborium::Value as Cv;
+    use lkg_bridged::shm::Header;
+
+    fn text(s: &str) -> Cv {
+        Cv::Text(s.into())
+    }
+
+    fn show_msg(settings: Vec<(Cv, Cv)>, bin: Option<Vec<u8>>) -> Vec<u8> {
+        let quilt = Cv::Map(vec![(text("settings"), Cv::Map(settings))]);
+        let mut top = vec![(
+            text("cmd"),
+            Cv::Map(vec![(text("show"), Cv::Map(vec![(text("quilt"), quilt)]))]),
+        )];
+        if let Some(b) = bin {
+            top.push((text("bin"), Cv::Bytes(b)));
+        }
+        let mut out = Vec::new();
+        ciborium::into_writer(&Cv::Map(top), &mut out).unwrap();
+        out
+    }
+
+    struct Fixture {
+        slot: Arc<Mutex<Option<Job>>>,
+        pipe: [i32; 2],
+        template: serde_json::Value,
+        derived: lkg_core::Derived,
+        state: ServeState,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let mut pipe = [0i32; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+                0
+            );
+            let cal = Calibration::from_json(DEFAULT_CALIBRATION).unwrap();
+            Fixture {
+                slot: Arc::new(Mutex::new(None)),
+                pipe,
+                template: serde_json::json!({"error": 0}),
+                derived: cal.derive(),
+                state: ServeState::default(),
+            }
+        }
+
+        fn handle(&mut self, raw: &[u8]) -> Result<Vec<u8>, String> {
+            handle(raw, &self.slot, self.pipe[1], &self.template, &self.derived, 0, &mut self.state)
+        }
+
+        fn woken(&self) -> bool {
+            let mut buf = [0u8; 8];
+            unsafe { libc::read(self.pipe[0], buf.as_mut_ptr() as *mut _, 8) > 0 }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.pipe[0]);
+                libc::close(self.pipe[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn shm_show_registers_and_nudges() {
+        let mut fx = Fixture::new();
+        let name = format!("lkg-handle-test-{}", std::process::id());
+        let header = Header { width: 16, height: 8, vx: 4, vy: 2, nbuf: 3, invert: 1 };
+        let client = ShmStream::create(&name, header).unwrap();
+        unsafe { client.frame_mut(1).fill(0x77) };
+        client.set_ready(1);
+
+        let msg = show_msg(vec![(text("shm"), text(&name))], None);
+        fx.handle(&msg).expect("shm show");
+        assert!(fx.woken());
+        let job = fx.slot.lock().unwrap().take().expect("job posted");
+        match &job.frame {
+            Frame::Shm(s) => {
+                assert_eq!(s.header, header);
+                assert_eq!(s.ready(), 1);
+                assert!(unsafe { s.frame(1) }.iter().all(|&b| b == 0x77));
+                // What the render loop does: consume, then the client's
+                // flow control sees it.
+                s.set_consumed(1);
+            }
+            Frame::Owned { .. } => panic!("expected shm frame"),
+        }
+        assert_eq!(job.pc.cols, 4);
+        assert_eq!(job.pc.rows, 2);
+        assert_eq!(job.pc.view_w, 4);
+        assert_eq!(job.pc.view_h, 4);
+        assert_ne!(job.pc.flags & 128, 0, "header invert must set the reflect flag");
+        assert_eq!(client.consumed(), 1);
+
+        // The second show is a pure nudge: same mapping, no reopen.
+        fx.handle(&msg).expect("nudge");
+        assert_eq!(fx.state.streams.len(), 1);
+
+        // hide drops the registration.
+        let mut hide = Vec::new();
+        ciborium::into_writer(
+            &Cv::Map(vec![(text("cmd"), Cv::Map(vec![(text("hide"), Cv::Map(vec![]))]))]),
+            &mut hide,
+        )
+        .unwrap();
+        fx.handle(&hide).expect("hide");
+        assert!(fx.state.streams.is_empty());
+
+        client.unlink();
+    }
+
+    #[test]
+    fn shm_show_rejects_missing_stream() {
+        let mut fx = Fixture::new();
+        let msg = show_msg(vec![(text("shm"), text("lkg-no-such-stream"))], None);
+        assert!(fx.handle(&msg).is_err());
+        assert!(!fx.woken());
+    }
+
+    #[test]
+    fn bmp_show_still_works() {
+        let mut fx = Fixture::new();
+        // 4x2 24-bit BMP, bottom-up, all-red pixels.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&[0; 8]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&4u32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        bmp.extend_from_slice(&[0, 0, 255].repeat(8));
+        let msg = show_msg(
+            vec![
+                (text("vx"), Cv::Integer(2.into())),
+                (text("vy"), Cv::Integer(2.into())),
+            ],
+            Some(bmp),
+        );
+        fx.handle(&msg).expect("bmp show");
+        assert!(fx.woken());
+        let job = fx.slot.lock().unwrap().take().expect("job posted");
+        match &job.frame {
+            Frame::Owned { width, height, rgba } => {
+                assert_eq!((*width, *height), (4, 2));
+                assert!(rgba.chunks(4).all(|p| p == [255, 0, 0, 255]));
+            }
+            Frame::Shm(_) => panic!("expected owned frame"),
+        }
+    }
 }
 
 /// Where the calibration came from, for the startup banner.

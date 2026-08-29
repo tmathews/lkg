@@ -62,3 +62,32 @@ is known to answer.
   state, windowCoords}], error: 0, version}`.
 - `show {targetDisplay, source: 'bindata', quilt: {type: 'image', settings:
   {vx, vy, vtotal, aspect, invert}}}` + BMP in `bin`; replies `{error: 0}`.
+
+## Live quilt streams (lkg-bridged extension)
+
+A BMP `show` costs a CBOR round-trip of ~3 bytes/pixel plus an encode and a
+per-pixel decode every frame - fine for stills, too slow for a live
+viewport. `lkg-bridged` adds a shared-memory path: the client puts raw RGBA
+frames in a file under `/dev/shm` (a 64-byte header plus a ring of 2-8
+buffers) and the ordinary `show` message - with `settings: {shm: <name>}`
+and no `bin` - registers the stream and doubles as the per-frame nudge, so
+clients still speak plain NNG/CBOR. NNG cannot pass file descriptors, which
+is also why dmabuf is out of reach on this transport.
+
+Header layout, counters, and the flow-control rule (never overwrite a ring
+buffer until `consumed + nbuf > frame`) are documented in
+`lkg-bridged/src/shm.rs`. Geometry is fixed at stream creation; to change
+it, create a new stream under a new name. `hide`/`wipe` drop all
+registrations.
+
+The reference client doubles as the benchmark:
+
+    cargo run --release --example live-demo              # shm path
+    cargo run --release --example live-demo -- --bmp     # old path, for A/B
+
+Renderer side, frames now update in place: a persistent, permanently-mapped
+staging buffer receives the pixels and the copy is recorded into the same
+command buffer as the draw that samples them. A same-size frame costs one
+memcpy and zero allocations; the old path (destroy image, reallocate,
+one-shot submit, `device_wait_idle`) only remains for size changes. This
+speeds up BMP clients too.
