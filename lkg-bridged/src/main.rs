@@ -47,6 +47,7 @@ fn main() {
     let mut windowed = false;
     let mut y_term_raw = false;
     let mut no_blend = false;
+    let mut half_offset = false;
     let mut url = SOCKET_URL.to_string();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -62,10 +63,11 @@ fn main() {
                 y_term_raw = matches!(it.next().as_deref(), Some("raw"));
             }
             "--no-blend" => no_blend = true,
+            "--half-offset" => half_offset = true,
             "--socket" => url = it.next().expect("--socket URL"),
             other => {
                 eprintln!("unknown argument {other}");
-                eprintln!("usage: lkg-bridged [--calibration f] [--connector NAME] [--windowed]\n       [--socket URL] [--y-term tilt|raw] [--no-blend]");
+                eprintln!("usage: lkg-bridged [--calibration f] [--connector NAME] [--windowed]\n       [--socket URL] [--y-term tilt|raw] [--no-blend] [--half-offset]");
                 std::process::exit(2);
             }
         }
@@ -112,6 +114,8 @@ fn main() {
                 let mut pc = push_constants(&derived, &blank_layout);
                 if y_term_raw { pc.flags |= 16; }
                 if no_blend { pc.flags |= 32; }
+                if half_offset { pc.flags |= 64; }
+    if half_offset { pc.flags |= 64; }
                 pc
             },
         )
@@ -137,6 +141,7 @@ fn main() {
     let mut shader_flags = 0u32;
     if y_term_raw { shader_flags |= 16; }
     if no_blend { shader_flags |= 32; }
+    if half_offset { shader_flags |= 64; }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     {
         let slot = slot.clone();

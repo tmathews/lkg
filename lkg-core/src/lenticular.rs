@@ -59,7 +59,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { y_term: YTerm::Tilt, view_blend: true, half_view_offset: true }
+        Options { y_term: YTerm::Tilt, view_blend: true, half_view_offset: false }
     }
 }
 
@@ -79,52 +79,44 @@ pub fn composite_rgba_with(d: &Derived, quilt: &Quilt, opt: &Options, out: &mut 
         YTerm::Tilt => d.tilt,
         YTerm::RawSlope => d.slope,
     };
-    // Bridge's `subpixelSize` is applied before the pitch multiply; our
-    // Derived::subp is already pitch-scaled, so undo that here.
-    let subpixel_size = d.subp / d.pitch;
 
     for y in 0..h {
-        // view_uv.y: 0 at the top, matching Bridge's `1.0 - VSUV.y`.
-        let mut vy = (y as f64 + 0.5) / h as f64;
+        // v = 0 at the bottom - the M0-validated convention. Bridge's own
+        // shader phrases the same geometry top-origin with its own
+        // precomputed uniforms; transplanting its lines into this
+        // convention mirrors the stripe diagonal (lkg-m0 stripe catches
+        // that; a still-image MAE does not).
+        let mut v = 1.0 - (y as f64 + 0.5) / h as f64;
         if d.flip_y {
-            vy = 1.0 - vy;
+            v = 1.0 - v;
         }
         for x in 0..w {
-            // Bridge snaps x to the pixel centre before anything else.
-            let mut vx = (x as f64 + 0.5) / w as f64;
+            let mut u = (x as f64 + 0.5) / w as f64;
             if d.flip_x {
-                vx = 1.0 - vx;
+                u = 1.0 - u;
             }
 
             let mut rgb = [0u8; 3];
             for (i, out_c) in rgb.iter_mut().enumerate() {
-                let mut z = vx + subpixel_size * i as f64;
-                z += vy * y_coeff;
-                z *= d.pitch;
-                z -= d.center;
+                let mut z = (u + v * y_coeff) * d.pitch - d.center + i as f64 * d.subp;
                 if opt.half_view_offset {
                     z += 0.5 / total;
                 }
-                z = 1.0 - z.rem_euclid(1.0);
-                if !d.inv_view {
-                    // Bridge folds invView into its uniforms; with it off,
-                    // undo the unconditional flip above.
+                z = z.rem_euclid(1.0);
+                if d.inv_view {
                     z = 1.0 - z;
                 }
-                let z = z.clamp(0.00001, 0.99999);
 
                 let scaled = z * total;
                 let view1 = scaled.floor();
-                let filter = scaled - view1;
+                let blend = scaled - view1;
                 let v1 = (view1 as u32) % total as u32;
-                // Bridge picks the channel matching this subpixel index;
-                // flipSubp swaps which end feeds red.
                 let channel = if d.ri == 2 { 2 - i } else { i };
-                let c1 = quilt.sample(v1, vx, 1.0 - vy)[channel] as f64;
+                let c1 = quilt.sample(v1, u, v)[channel] as f64;
                 *out_c = if opt.view_blend {
                     let v2 = (v1 + 1) % total as u32;
-                    let c2 = quilt.sample(v2, vx, 1.0 - vy)[channel] as f64;
-                    (c1 + (c2 - c1) * filter).round().clamp(0.0, 255.0) as u8
+                    let c2 = quilt.sample(v2, u, v)[channel] as f64;
+                    (c1 + (c2 - c1) * blend).round().clamp(0.0, 255.0) as u8
                 } else {
                     c1 as u8
                 };

@@ -1,9 +1,16 @@
 #version 450
-// Port of Looking Glass Bridge's own lenticular shader, recovered from
-// libbridge_inproc.so. Reproduced closely on purpose: the details that do
-// not show up in a still capture - the half-view offset and, above all,
-// blending between adjacent views - are what make the hologram glide as you
-// move rather than step through views and snap at the edge.
+// The lenticular pass. Geometry is the M0-validated mapping (bottom-origin
+// v, canonical pitch/tilt from pylightio's derivation) - its stripe
+// diagonal was verified identical to Bridge's real output. On top of that,
+// Bridge's view filtering: sample the two adjacent views and mix by the
+// fractional view index, which is what makes the hologram glide between
+// views instead of stepping.
+//
+// Bridge's own shader phrases the same geometry in a top-origin convention
+// with its own precomputed uniforms. Do NOT transplant lines from it into
+// this convention - that mirrors the stripe diagonal and collapses the
+// stereo (verified with lkg-m0 stripe: drift -7/+5/+10 here and in
+// Bridge's output, +7/-5/-10 when mixed).
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 layout(set = 0, binding = 0) uniform sampler2D u_quilt;
@@ -15,7 +22,8 @@ layout(push_constant) uniform PC {
     float center;
     float slope;         // raw calibration slope, for --y-term raw
     uint  flags;         // 1 invView | 2 flipX | 4 flipY | 8 flipSubp
-                         // 16 use raw slope for the y term | 32 no view blend
+                         // 16 raw slope as y term | 32 no view blend
+                         // 64 half-view offset
     uint  cols;
     uint  rows;
     uint  total;
@@ -37,38 +45,31 @@ vec3 sample_view(uint view, float u, float v) {
 }
 
 void main() {
-    vec2 size = vec2(textureSize(u_quilt, 0));    // only for the pixel snap below
     float u = v_uv.x;
-    float v = v_uv.y;                             // 0 at the TOP, as Bridge uses
+    float v = 1.0 - v_uv.y;                       // v = 0 at the bottom
     if ((pc.flags & 2u) != 0u) u = 1.0 - u;
     if ((pc.flags & 4u) != 0u) v = 1.0 - v;
 
-    // Bridge's subpixelSize is applied before the pitch multiply; our subp
-    // push constant is already pitch-scaled, so divide it back out.
-    float subpixel_size = pc.subp / pc.pitch;
+    float y_coeff = ((pc.flags & 16u) != 0u) ? pc.slope : pc.tilt;
     float total = float(pc.total);
 
     vec3 col;
     for (int i = 0; i < 3; i++) {
-        float z = u + subpixel_size * float(i);
-        z += v * (((pc.flags & 16u) != 0u) ? pc.slope : pc.tilt);
-        z *= pc.pitch;
-        z -= pc.center;
-        z += 0.5 / total;                         // counteract the view-filter shift
-        z = 1.0 - fract(z);                       // Bridge folds invView into this
-        if ((pc.flags & 1u) == 0u) z = 1.0 - z;
-        z = clamp(z, 0.00001, 0.99999);
+        float z = (u + v * y_coeff) * pc.pitch - pc.center + float(i) * pc.subp;
+        if ((pc.flags & 64u) != 0u) z += 0.5 / total;
+        z = fract(z);
+        if ((pc.flags & 1u) != 0u) z = 1.0 - z;
 
         float scaled = z * total;
         float view1 = floor(scaled);
         float blend = scaled - view1;
 
         int channel = ((pc.flags & 8u) != 0u) ? 2 - i : i;
-        float c1 = sample_view(uint(view1), u, 1.0 - v)[channel];
+        float c1 = sample_view(uint(view1), u, v)[channel];
         if ((pc.flags & 32u) != 0u) {
             col[i] = c1;
         } else {
-            float c2 = sample_view(uint(view1) + 1u, u, 1.0 - v)[channel];
+            float c2 = sample_view(uint(view1) + 1u, u, v)[channel];
             col[i] = mix(c1, c2, blend);
         }
     }

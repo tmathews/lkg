@@ -10,6 +10,7 @@ fn main() {
     let mut windowed = false;
     let mut y_term_raw = false;
     let mut no_blend = false;
+    let mut half_offset = false;
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -25,11 +26,12 @@ fn main() {
                 y_term_raw = matches!(it.next().as_deref(), Some("raw"));
             }
             "--no-blend" => no_blend = true,
+            "--half-offset" => half_offset = true,
             _ => positional.push(a),
         }
     }
     if positional.len() != 3 {
-        eprintln!("usage: lkg-display <quilt.png> <cols> <rows> [--calibration f] [--connector NAME]\n       [--windowed] [--y-term tilt|raw] [--no-blend]");
+        eprintln!("usage: lkg-display <quilt.png> <cols> <rows> [--calibration f] [--connector NAME]\n       [--windowed] [--y-term tilt|raw] [--no-blend] [--half-offset]");
         std::process::exit(2);
     }
     let cols: u32 = positional[1].parse().expect("cols");
@@ -77,6 +79,7 @@ fn main() {
     let mut pc = push_constants(&derived, &layout);
     if y_term_raw { pc.flags |= 16; }
     if no_blend { pc.flags |= 32; }
+    if half_offset { pc.flags |= 64; }
     let mut renderer = unsafe {
         vk::Renderer::new(display_ptr, surface_ptr, w as u32, h as u32, quilt_w, quilt_h, &quilt_rgba, pc)
             .expect("vulkan init")

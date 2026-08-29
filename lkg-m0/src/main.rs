@@ -23,7 +23,8 @@ fn main() {
                  lkg-m0 diff <a.png> <b.png> <diff.png>\n       \
                  lkg-m0 tone <a.png> <b.png>\n       \
                  lkg-m0 sweep <cal.json> <quilt.png> <cols> <rows> <bridge-capture.png>\n       \
-                 lkg-m0 period <image.png>";
+                 lkg-m0 period <image.png>\n       \
+                 lkg-m0 stripe <image.png>";
     match args.get(1).map(String::as_str) {
         Some("quilt") if args.len() == 5 => {
             let (out, cols, rows) = (&args[2], parse(&args[3]), parse(&args[4]));
@@ -138,6 +139,40 @@ fn main() {
                 }
             }
             println!("dominant period: {} px (corr {:+.4})", best.0, best.1);
+        }
+        // The stripe-slope check the period metric cannot do: correlate a
+        // scanline against one dy rows below and report which lag lines
+        // them up. The sign of that drift is the lenticular diagonal - the
+        // thing a mixed-up y convention silently mirrors.
+        Some("stripe") if args.len() == 3 => {
+            let (w, h, img) = read_png(&args[2]);
+            let line = |y: usize| -> Vec<f64> {
+                let mut v: Vec<f64> = (0..w as usize)
+                    .map(|x| {
+                        let i = (y * w as usize + x) * 4;
+                        (img[i] as f64 + img[i + 1] as f64 + img[i + 2] as f64) / 3.0
+                    })
+                    .collect();
+                let m = v.iter().sum::<f64>() / v.len() as f64;
+                v.iter_mut().for_each(|p| *p -= m);
+                v
+            };
+            let y0 = h as usize / 2;
+            for dy in [4usize, 8, 16] {
+                let a = line(y0);
+                let b = line(y0 + dy);
+                let mut best = (0i32, f64::MIN);
+                for lag in -12i32..=12 {
+                    let mut corr = 0.0;
+                    for x in 12..(w as usize - 12) {
+                        corr += a[x] * b[(x as i32 + lag) as usize];
+                    }
+                    if corr > best.1 {
+                        best = (lag, corr);
+                    }
+                }
+                println!("  dy={dy:2}: stripes drift {} px  (lag {:+})", best.0.abs(), best.0);
+            }
         }
         Some("tone") if args.len() == 4 => {
             // For each source intensity bucket (16 buckets), the mean intensity
