@@ -212,6 +212,81 @@ pub fn from_edid(
     })
 }
 
+/// The calibration this crate was developed against, as dumped from Bridge
+/// 2.6.3 for a Looking Glass Go. Last-resort fallback when no panel is
+/// present or its model is not in the [`from_edid`] table.
+pub const DEFAULT_CALIBRATION: &str = include_str!("../testdata-go-calibration.json");
+
+/// Which of the three sources a [`resolve_calibration`] result came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibrationSource {
+    /// An explicit file, e.g. a `--calibration` flag.
+    File,
+    /// The panel's own EDID - the normal path, no vendor software needed.
+    Edid,
+    /// A panel was found but [`from_edid`] does not know its model.
+    BuiltinUnknownModel { width: u32, height: u32 },
+    /// No Looking Glass panel was found at all.
+    BuiltinNoPanel,
+}
+
+impl CalibrationSource {
+    /// What the operator should be told when the resolution fell back.
+    /// `None` when the calibration is real.
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            CalibrationSource::BuiltinUnknownModel { width, height } => Some(format!(
+                "unknown panel model {width}x{height}; falling back to built-in calibration"
+            )),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CalibrationSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CalibrationSource::File => "file",
+            CalibrationSource::Edid => "EDID",
+            CalibrationSource::BuiltinUnknownModel { .. } | CalibrationSource::BuiltinNoPanel => {
+                "built-in fallback"
+            }
+        })
+    }
+}
+
+/// Resolve a panel's calibration from the best source available.
+///
+/// Precedence: an explicit `path`, then `panel`'s EDID, then
+/// [`DEFAULT_CALIBRATION`]. Every binary in this workspace resolves
+/// calibration this way, so they all agree on what a given panel is.
+///
+/// Silent by design - the returned [`CalibrationSource`] carries both the
+/// banner text (via `Display`) and any [`warning`](CalibrationSource::warning)
+/// for the caller to print.
+pub fn resolve_calibration(
+    path: Option<&str>,
+    panel: Option<&crate::Panel>,
+) -> Result<(Calibration, CalibrationSource), String> {
+    if let Some(p) = path {
+        let json = std::fs::read_to_string(p)
+            .map_err(|e| format!("read calibration {p}: {e}"))?;
+        return Ok((Calibration::from_json(&json)?, CalibrationSource::File));
+    }
+    // The panel's own EDID carries pitch/slope/center; the rest is
+    // per-model. No vendor software needed.
+    let source = match panel {
+        Some(p) => {
+            if let Some(c) = from_edid(&p.name, p.width, p.height, p.pitch, p.slope, p.center) {
+                return Ok((c, CalibrationSource::Edid));
+            }
+            CalibrationSource::BuiltinUnknownModel { width: p.width, height: p.height }
+        }
+        None => CalibrationSource::BuiltinNoPanel,
+    };
+    Ok((Calibration::from_json(DEFAULT_CALIBRATION)?, source))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -29,7 +29,9 @@ use wayland_protocols::xdg::shell::client::{
 
 use lkg_core::QuiltLayout;
 
-pub const DEFAULT_CALIBRATION: &str = include_str!("../../lkg-core/testdata-go-calibration.json");
+/// Re-exported from `lkg-core`, which owns it; kept here so callers that
+/// already depend on this crate for the renderer need not name both.
+pub use lkg_core::DEFAULT_CALIBRATION;
 
 // ---------------------------------------------------------------- wayland
 

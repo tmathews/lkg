@@ -17,8 +17,11 @@ pub mod discover;
 pub mod lenticular;
 pub mod quilt;
 
-pub use calibration::{from_edid, Calibration, Derived};
+pub use calibration::{
+    from_edid, resolve_calibration, Calibration, CalibrationSource, Derived,
+    DEFAULT_CALIBRATION,
+};
 pub use camera::{view_offsets, ViewOffsets};
 pub use discover::{panels, Panel};
 pub use lenticular::{composite_rgba, composite_rgba_with, Options, YTerm, INV_VIEW_PHASE};
-pub use quilt::{Quilt, QuiltLayout};
+pub use quilt::{default_quilt, Quilt, QuiltLayout};

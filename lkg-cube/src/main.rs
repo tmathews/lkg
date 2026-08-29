@@ -39,8 +39,8 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use glam::Mat4;
-use lkg_core::{Calibration, QuiltLayout};
-use lkg_display::{push_constants, vk, write_png, Platform, DEFAULT_CALIBRATION};
+use lkg_core::QuiltLayout;
+use lkg_display::{push_constants, vk, write_png, Platform};
 
 use crate::scene::{Camera, Scene};
 
@@ -48,10 +48,11 @@ fn main() {
     let mut calibration_path = None;
     let mut connector = None;
     let mut fullscreen = false;
-    // Bridge's own advertised default for the Go, so the demo and the
-    // `defaultQuilt` lkg-bridged reports to clients describe the same shape.
-    let mut views = (11u32, 6u32);
-    let mut quilt = (4092u32, 4092u32);
+    // Unset means the panel's own default quilt, resolved once the
+    // calibration identifies the model - the same shape `lkg-bridged`
+    // advertises to its clients as `defaultQuilt`.
+    let mut views: Option<(u32, u32)> = None;
+    let mut quilt: Option<(u32, u32)> = None;
     let mut focal = scene::DEFAULT_FOCAL;
     let mut fov_deg = scene::DEFAULT_FOV_DEG;
     let mut invert = false;
@@ -62,8 +63,8 @@ fn main() {
             "--calibration" => calibration_path = it.next(),
             "--connector" => connector = it.next(),
             "--fullscreen" => fullscreen = true,
-            "--views" => views = parse_pair(&it.next().expect("--views CxR")),
-            "--quilt" => quilt = parse_pair(&it.next().expect("--quilt WxH")),
+            "--views" => views = Some(parse_pair(&it.next().expect("--views CxR"))),
+            "--quilt" => quilt = Some(parse_pair(&it.next().expect("--quilt WxH"))),
             "--focal" => focal = it.next().expect("--focal N").parse().expect("focal"),
             "--fov" => fov_deg = it.next().expect("--fov DEG").parse().expect("fov"),
             "--invert" => invert = true,
@@ -75,8 +76,26 @@ fn main() {
             }
         }
     }
-    let (cols, rows) = views;
-    let (qw, qh) = quilt;
+    let panels = lkg_core::panels();
+    for p in &panels {
+        println!("panel: {} on {} ({}x{})", p.name, p.connector, p.width, p.height);
+    }
+    let panel = match &connector {
+        Some(c) => panels.iter().find(|p| &p.connector == c),
+        None => panels.first(),
+    };
+    let (cal, cal_source) =
+        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).expect("calibration");
+    if let Some(w) = cal_source.warning() {
+        eprintln!("warning: {w}");
+    }
+    println!("calibration: {} (from {cal_source})", cal.serial);
+    let derived = cal.derive();
+
+    // Whatever the flags did not pin comes from the panel's default quilt.
+    let default = lkg_core::default_quilt(&cal);
+    let (cols, rows) = views.unwrap_or((default.columns, default.rows));
+    let (qw, qh) = quilt.unwrap_or((default.width(), default.height()));
     assert!(cols > 0 && rows > 0, "--views needs non-zero columns and rows");
     assert!(
         qw % cols == 0 && qh % rows == 0,
@@ -88,18 +107,6 @@ fn main() {
         view_width: qw / cols,
         view_height: qh / rows,
     };
-
-    let panels = lkg_core::panels();
-    for p in &panels {
-        println!("panel: {} on {} ({}x{})", p.name, p.connector, p.width, p.height);
-    }
-    let panel = match &connector {
-        Some(c) => panels.iter().find(|p| &p.connector == c),
-        None => panels.first(),
-    };
-    let (cal, cal_source) = resolve_calibration(calibration_path.as_deref(), panel);
-    println!("calibration: {} (from {cal_source})", cal.serial);
-    let derived = cal.derive();
 
     let target = connector.clone().or_else(|| panels.first().map(|p| p.connector.clone()));
     if target.is_none() && fullscreen {
@@ -212,28 +219,3 @@ fn parse_pair(s: &str) -> (u32, u32) {
     (a.parse().expect("number"), b.parse().expect("number"))
 }
 
-/// Where the calibration came from, for the startup banner. The panel's own
-/// EDID carries pitch/slope/center; the rest is per-model.
-fn resolve_calibration(
-    path: Option<&str>,
-    panel: Option<&lkg_core::Panel>,
-) -> (Calibration, &'static str) {
-    if let Some(p) = path {
-        let json = std::fs::read_to_string(p).expect("read calibration");
-        return (Calibration::from_json(&json).expect("parse calibration"), "file");
-    }
-    if let Some(p) = panel {
-        if let Some(c) = lkg_core::from_edid(&p.name, p.width, p.height, p.pitch, p.slope, p.center)
-        {
-            return (c, "EDID");
-        }
-        eprintln!(
-            "warning: unknown panel model {}x{}; falling back to built-in calibration",
-            p.width, p.height
-        );
-    }
-    (
-        Calibration::from_json(DEFAULT_CALIBRATION).expect("built-in calibration"),
-        "built-in fallback",
-    )
-}

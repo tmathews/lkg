@@ -1,8 +1,8 @@
 //! Static-quilt viewer: `lkg-display <quilt.png> <cols> <rows>`.
 //! See the library crate for the platform and renderer this drives.
 
-use lkg_display::{push_constants, read_png, vk, Platform, DEFAULT_CALIBRATION};
-use lkg_core::{Calibration, QuiltLayout};
+use lkg_display::{push_constants, read_png, vk, Platform};
+use lkg_core::QuiltLayout;
 
 fn main() {
     let mut calibration_path = None;
@@ -45,7 +45,11 @@ fn main() {
         Some(c) => panels.iter().find(|p| &p.connector == c),
         None => panels.first(),
     };
-    let (cal, cal_source) = resolve_calibration(calibration_path.as_deref(), panel);
+    let (cal, cal_source) =
+        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).expect("calibration");
+    if let Some(w) = cal_source.warning() {
+        eprintln!("warning: {w}");
+    }
     println!("calibration: {} (from {cal_source})", cal.serial);
     let derived = cal.derive();
 
@@ -104,31 +108,4 @@ fn main() {
         }
     }
     unsafe { renderer.destroy() };
-}
-
-/// Where the calibration came from, for the startup banner.
-fn resolve_calibration(
-    path: Option<&str>,
-    panel: Option<&lkg_core::Panel>,
-) -> (lkg_core::Calibration, &'static str) {
-    if let Some(p) = path {
-        let json = std::fs::read_to_string(p).expect("read calibration");
-        return (Calibration::from_json(&json).expect("parse calibration"), "file");
-    }
-    // The panel's own EDID carries pitch/slope/center; the rest is
-    // per-model. No vendor software needed.
-    if let Some(p) = panel {
-        if let Some(c) = lkg_core::from_edid(&p.name, p.width, p.height, p.pitch, p.slope, p.center)
-        {
-            return (c, "EDID");
-        }
-        eprintln!(
-            "warning: unknown panel model {}x{}; falling back to built-in calibration",
-            p.width, p.height
-        );
-    }
-    (
-        Calibration::from_json(DEFAULT_CALIBRATION).expect("built-in calibration"),
-        "built-in fallback",
-    )
 }

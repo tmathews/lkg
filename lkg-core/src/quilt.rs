@@ -25,6 +25,27 @@ impl QuiltLayout {
     }
 }
 
+/// The quilt shape Bridge advertises for this panel as its `defaultQuilt`.
+///
+/// Per-*model*, like the rest of the optics table in
+/// [`crate::calibration::from_edid`], and keyed the same way - on the native
+/// resolution. `lkg-bridged` reports this to clients and `lkg-cube` renders
+/// it, so the shape a client is told to produce and the shape this workspace
+/// produces are the same number in one place.
+///
+/// Unknown models get the Go's shape, which is the same fallback
+/// [`crate::resolve_calibration`] already makes for their calibration.
+pub fn default_quilt(cal: &crate::Calibration) -> QuiltLayout {
+    let (w, h, columns, rows) = match (cal.screen_w as u32, cal.screen_h as u32) {
+        // Go (portrait 1440x2560): 11x6 = 66 views of 372x682.
+        (1440, 2560) => (4092, 4092, 11, 6),
+        // Unknown model: the Go's shape, the same fallback
+        // `resolve_calibration` makes for such a panel's calibration.
+        _ => (4092, 4092, 11, 6),
+    };
+    QuiltLayout { columns, rows, view_width: w / columns, view_height: h / rows }
+}
+
 /// A quilt: tightly packed RGBA8 pixels plus their layout.
 pub struct Quilt<'a> {
     pub layout: QuiltLayout,
@@ -73,6 +94,21 @@ impl<'a> Quilt<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Go's default quilt is what Bridge 2.6.3 advertises, and it is
+    /// the one number `lkg-bridged` reports to clients and `lkg-cube`
+    /// renders. Changing it should be a deliberate edit here, not a drift
+    /// between two crates.
+    #[test]
+    fn the_go_default_quilt_is_bridges() {
+        let cal = crate::Calibration::from_json(crate::DEFAULT_CALIBRATION).unwrap();
+        assert_eq!((cal.screen_w as u32, cal.screen_h as u32), (1440, 2560), "the Go");
+        let q = default_quilt(&cal);
+        assert_eq!((q.width(), q.height()), (4092, 4092), "quiltX/quiltY");
+        assert_eq!((q.columns, q.rows), (11, 6), "tileX/tileY");
+        assert_eq!(q.total_views(), 66);
+        assert_eq!((q.view_width, q.view_height), (372, 682));
+    }
 
     #[test]
     fn tile_addressing() {

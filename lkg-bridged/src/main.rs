@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lkg_bridged::shm::ShmStream;
-use lkg_core::{Calibration, QuiltLayout};
-use lkg_display::{push_constants, vk, Pc, Platform, DEFAULT_CALIBRATION};
+use lkg_core::QuiltLayout;
+use lkg_display::{push_constants, vk, Pc, Platform};
 
 const SOCKET_URL: &str = "ipc:///tmp/holoplay-driver.ipc";
 
@@ -101,7 +101,11 @@ fn main() {
         Some(c) => panels.iter().find(|p| &p.connector == c),
         None => panels.first(),
     };
-    let (cal, cal_source) = resolve_calibration(calibration_path.as_deref(), panel);
+    let (cal, cal_source) =
+        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).expect("calibration");
+    if let Some(w) = cal_source.warning() {
+        eprintln!("warning: {w}");
+    }
     println!("calibration: {} (from {cal_source})", cal.serial);
     let derived = cal.derive();
     // Clients receive the calibration verbatim, so serve what we resolved.
@@ -161,7 +165,8 @@ fn main() {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     {
         let slot = slot.clone();
-        let reply_template = device_reply(&cal_json, &cal.serial, derived.aspect);
+        let reply_template =
+            device_reply(&cal_json, &cal.serial, derived.aspect, lkg_core::default_quilt(&cal));
         let derived = derived;
         let url_thread = url.clone();
         std::thread::spawn(move || {
@@ -272,15 +277,22 @@ fn main() {
 // ---------------------------------------------------------------- protocol
 
 /// The `init`/`info` reply: the captured Bridge 2.6.3 schema with our
-/// version string. `defaultQuilt` matches what Bridge advertises for the Go.
-fn device_reply(cal_json: &str, serial: &str, aspect: f64) -> serde_json::Value {
+/// version string. `defaultQuilt` is [`lkg_core::default_quilt`], the same
+/// shape `lkg-cube` renders when no flag overrides it.
+fn device_reply(
+    cal_json: &str,
+    serial: &str,
+    aspect: f64,
+    quilt: QuiltLayout,
+) -> serde_json::Value {
     let calibration: serde_json::Value = serde_json::from_str(cal_json).expect("calibration json");
     serde_json::json!({
         "devices": [{
             "calibration": calibration,
             "defaultQuilt": {
                 "quiltAspect": aspect,
-                "quiltX": 4092, "quiltY": 4092, "tileX": 11, "tileY": 6
+                "quiltX": quilt.width(), "quiltY": quilt.height(),
+                "tileX": quilt.columns, "tileY": quilt.rows
             },
             "hardwareVersion": if serial.starts_with("LKG-") { "go_p" } else { "thirdparty" },
             "hwid": serial,
@@ -526,6 +538,7 @@ mod tests {
     use super::*;
     use ciborium::Value as Cv;
     use lkg_bridged::shm::Header;
+    use lkg_core::{Calibration, DEFAULT_CALIBRATION};
 
     fn text(s: &str) -> Cv {
         Cv::Text(s.into())
@@ -678,31 +691,4 @@ mod tests {
             Frame::Shm(_) => panic!("expected owned frame"),
         }
     }
-}
-
-/// Where the calibration came from, for the startup banner.
-fn resolve_calibration(
-    path: Option<&str>,
-    panel: Option<&lkg_core::Panel>,
-) -> (lkg_core::Calibration, &'static str) {
-    if let Some(p) = path {
-        let json = std::fs::read_to_string(p).expect("read calibration");
-        return (Calibration::from_json(&json).expect("parse calibration"), "file");
-    }
-    // The panel's own EDID carries pitch/slope/center; the rest is
-    // per-model. No vendor software needed.
-    if let Some(p) = panel {
-        if let Some(c) = lkg_core::from_edid(&p.name, p.width, p.height, p.pitch, p.slope, p.center)
-        {
-            return (c, "EDID");
-        }
-        eprintln!(
-            "warning: unknown panel model {}x{}; falling back to built-in calibration",
-            p.width, p.height
-        );
-    }
-    (
-        Calibration::from_json(DEFAULT_CALIBRATION).expect("built-in calibration"),
-        "built-in fallback",
-    )
 }
