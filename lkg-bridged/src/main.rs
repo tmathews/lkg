@@ -411,8 +411,12 @@ fn handle(
                     .and_then(|(_, v)| v.as_text().map(String::from))
             });
             if let Some(name) = shm_name {
-                let stream = match state.streams.get(&name) {
-                    Some(s) => s.clone(),
+                // A cached mapping is only good while the client hasn't
+                // replaced the file under the same name (it may not - a
+                // crashed-and-restarted client can't know).
+                let cached = state.streams.get(&name).filter(|s| s.is_current()).cloned();
+                let stream = match cached {
+                    Some(s) => s,
                     None => {
                         let s = Arc::new(ShmStream::open(&name)?);
                         let h = &s.header;

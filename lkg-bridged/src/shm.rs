@@ -120,6 +120,10 @@ pub fn resolve_path(name: &str) -> Result<String, String> {
 pub struct ShmStream {
     ptr: *mut u8,
     len: usize,
+    /// Identity of the mapped file, to notice when a client has replaced
+    /// the file under the same name (the mapping would silently keep the
+    /// dead inode alive otherwise).
+    dev_ino: (u64, u64),
     pub header: Header,
     pub name: String,
 }
@@ -184,6 +188,12 @@ impl ShmStream {
             return Err(format!("mmap {path}: {}", std::io::Error::last_os_error()));
         }
         let ptr = ptr as *mut u8;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let dev_ino = if unsafe { libc::stat(cpath.as_ptr(), &mut st) } == 0 {
+            (st.st_dev, st.st_ino)
+        } else {
+            (0, 0)
+        };
         let w32 = |off: usize, v: u32| unsafe {
             std::ptr::write(ptr.add(off) as *mut u32, v.to_le());
         };
@@ -196,10 +206,16 @@ impl ShmStream {
         w32(24, header.nbuf);
         w32(28, FORMAT_RGBA8);
         w32(48, header.invert);
-        Ok(ShmStream { ptr, len, header, name: name.to_string() })
+        Ok(ShmStream { ptr, len, dev_ino, header, name: name.to_string() })
     }
 
     fn map(fd: i32, len: usize, name: &str) -> Result<ShmStream, String> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let dev_ino = if unsafe { libc::fstat(fd, &mut st) } == 0 {
+            (st.st_dev, st.st_ino)
+        } else {
+            (0, 0)
+        };
         if len < HEADER_SIZE {
             return Err(format!("{name}: {len} bytes is smaller than the header"));
         }
@@ -248,7 +264,18 @@ impl ShmStream {
         if len < need {
             return fail(format!("{name}: {len} bytes, need {need}"));
         }
-        Ok(ShmStream { ptr, len, header, name: name.to_string() })
+        Ok(ShmStream { ptr, len, dev_ino, header, name: name.to_string() })
+    }
+
+    /// Is the mapped file still the one at this stream's path? False once
+    /// a client has unlinked or replaced it - a cached registration must
+    /// then be reopened instead of silently serving the dead inode.
+    pub fn is_current(&self) -> bool {
+        let Ok(path) = resolve_path(&self.name) else { return false };
+        let Ok(cpath) = std::ffi::CString::new(path) else { return false };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let exists = unsafe { libc::stat(cpath.as_ptr(), &mut st) } == 0;
+        exists && (st.st_dev, st.st_ino) == self.dev_ino
     }
 
     fn counter(&self, off: usize) -> &AtomicU64 {
@@ -357,6 +384,23 @@ mod tests {
         f.set_len(HEADER_SIZE as u64 + 10).unwrap();
         assert!(ShmStream::open(&name).is_err());
         w.unlink();
+    }
+
+    #[test]
+    fn replaced_file_detected() {
+        let name = tmp_name("replace");
+        let header = Header { width: 8, height: 4, vx: 4, vy: 2, nbuf: 3, invert: 0 };
+        let first = ShmStream::create(&name, header).expect("create");
+        let server = ShmStream::open(&name).expect("open");
+        assert!(server.is_current());
+        // Client goes away and a new one recreates the same name.
+        first.unlink();
+        assert!(!server.is_current(), "unlinked file must invalidate the mapping");
+        let second = ShmStream::create(&name, header).expect("recreate");
+        assert!(!server.is_current(), "replaced file must invalidate the mapping");
+        let reopened = ShmStream::open(&name).expect("reopen");
+        assert!(reopened.is_current());
+        second.unlink();
     }
 
     #[test]
