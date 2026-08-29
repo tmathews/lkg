@@ -27,7 +27,6 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::{self, XdgWmBase},
 };
 
-use lkg_core::QuiltLayout;
 
 /// Re-exported from `lkg-core`, which owns it; kept here so callers that
 /// already depend on this crate for the renderer need not name both.
@@ -238,47 +237,11 @@ impl Platform {
     }
 }
 
-/// Push constants must match lenticular.frag's PC block field-for-field.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct Pc {
-    pub tilt: f32,
-    pub pitch: f32,
-    pub subp: f32,
-    pub center: f32,
-    /// Raw calibration slope; used when the caller selects the raw y-term.
-    pub slope: f32,
-    /// 1 invView (forward-order phase, not a reflection) | 2 flipX
-    /// | 4 flipY | 8 flipSubp | 128 reflect view order (client invert);
-    /// 16/32/64 are the A/B flags, see lenticular.frag.
-    pub flags: u32,
-    pub cols: u32,
-    pub rows: u32,
-    pub total: u32,
-    pub view_w: u32,
-    pub view_h: u32,
-}
-
-pub fn push_constants(d: &lkg_core::Derived, l: &QuiltLayout) -> Pc {
-    let mut flags = 0u32;
-    if d.inv_view { flags |= 1 }
-    if d.flip_x { flags |= 2 }
-    if d.flip_y { flags |= 4 }
-    if d.ri == 2 { flags |= 8 }
-    Pc {
-        tilt: d.tilt as f32,
-        pitch: d.pitch as f32,
-        subp: d.subp as f32,
-        center: d.center as f32,
-        slope: d.slope as f32,
-        flags,
-        cols: l.columns,
-        rows: l.rows,
-        total: l.total_views(),
-        view_w: l.view_width,
-        view_h: l.view_height,
-    }
-}
+/// The lenticular shader's push block and the values that fill it, from
+/// [`lkg_core::shader`] -- re-exported because they were defined here
+/// until the shader itself moved next to the CPU reference it has to
+/// agree with. `lkg-cube` and `lkg-bridged` reach them through this.
+pub use lkg_core::{push_constants, Pc};
 
 pub fn write_png(path: &str, w: u32, h: u32, rgba: &[u8]) {
     let file = std::fs::File::create(path).expect("create png");
@@ -309,8 +272,7 @@ pub mod vk {
     use ash::vk;
     use std::os::raw::c_void;
 
-    const VERT: &[u8] = include_bytes!("../shaders/lenticular.vert.spv");
-    const FRAG: &[u8] = include_bytes!("../shaders/lenticular.frag.spv");
+    pub(crate) use lkg_core::{LENTICULAR_FRAG_SPV as FRAG, LENTICULAR_VERT_SPV as VERT};
 
     pub struct Renderer {
         _entry: ash::Entry,
