@@ -86,9 +86,6 @@ fn main() {
     };
     unsafe { renderer.draw().expect("draw") };
     println!("presented");
-    platform.reassert_fullscreen();
-    let want = (derived.screen_w as i32, derived.screen_h as i32);
-    let mut fullscreen_tries = 0u32;
 
     loop {
         platform.app.configured = false;
@@ -102,10 +99,6 @@ fn main() {
                 (w, h) = (nw, nh);
                 unsafe { renderer.resize(w as u32, h as u32).expect("resize") };
                 println!("resized to {w}x{h}");
-            }
-            if platform.fullscreen_output.is_some() && (w, h) != want && fullscreen_tries < 10 {
-                fullscreen_tries += 1;
-                platform.reassert_fullscreen();
             }
             unsafe { renderer.draw().expect("draw") };
         }

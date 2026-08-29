@@ -12,11 +12,13 @@
 //! Looking Glass Bridge 2.6.3 output.
 
 pub mod calibration;
+pub mod camera;
 pub mod discover;
 pub mod lenticular;
 pub mod quilt;
 
 pub use calibration::{from_edid, Calibration, Derived};
+pub use camera::{view_offsets, ViewOffsets};
 pub use discover::{panels, Panel};
 pub use lenticular::{composite_rgba, composite_rgba_with, Options, YTerm, INV_VIEW_PHASE};
 pub use quilt::{Quilt, QuiltLayout};

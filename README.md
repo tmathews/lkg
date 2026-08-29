@@ -16,12 +16,20 @@ wire protocol, in Rust.
   socket feeding the same renderer. Alice/LG connects unchanged and cannot
   tell the difference; quilt BMP decode verified bit-exact against bytes from
   the real client encoder.
+- `lkg-cube` - the realtime demo: a spinning cube drawn once per view
+  straight into a GPU-resident quilt. Everything else in this repo consumes
+  quilts; this is the one thing that makes them.
 
-Known gap: window placement. Compositors that map new windows onto the
-focused output (kosmos does) can land the fullscreen surface on the wrong
-monitor; fullscreen-on-output is re-asserted until the configure matches the
-panel size, but a compositor-side rule for app_id `lkg-display` is the real
-fix.
+Window placement. Compositors that map new windows onto the focused output
+(kosmos does) can land a fullscreen surface on the wrong monitor. The
+re-assert loop that used to chase this is gone: it fought the compositor, it
+silently overrode `--windowed` - so that flag put the surface on the panel
+anyway - and it still lost often enough to be worth nothing. What works on
+every compositor is to start windowed, drag the window onto the panel and
+fullscreen it there, which is what `lkg-cube` now defaults to. Fullscreen is
+still requested once at map time when an output is named, and a compositor
+rule for app_id `lkg-display` remains the durable fix for the unattended
+case.
 
 ## Calibration lives in the EDID
 
@@ -62,6 +70,68 @@ is known to answer.
   state, windowCoords}], error: 0, version}`.
 - `show {targetDisplay, source: 'bindata', quilt: {type: 'image', settings:
   {vx, vy, vtotal, aspect, invert}}}` + BMP in `bin`; replies `{error: 0}`.
+
+## Realtime 3D (lkg-cube)
+
+    cargo run --release -p lkg-cube                   # windowed: drag onto the panel, fullscreen it
+    cargo run --release -p lkg-cube -- --fullscreen   # ask at map time, if your compositor obliges
+
+A client that hands over finished quilts - a BMP `show`, or the shared-memory
+stream below - still has to get its pixels onto the CPU first, which for a
+live 3D scene means a GPU readback and a stall. An application that draws its
+own scene should never do that: it should render the views straight into the
+quilt and leave them there.
+
+`Renderer::enable_quilt_target` makes that the same renderer rather than a
+second one. The quilt image already carried `SAMPLED`; it now also carries
+`COLOR_ATTACHMENT` and gets a depth buffer, so `begin_quilt_pass` /
+`end_quilt_pass` open one rendering pass across the whole quilt, let the
+caller draw each view into its own tile with nothing but a viewport change
+between them, and then run the *unchanged* lenticular pass over the result.
+Views and the pass that samples them share one command buffer and one
+submission; no pixel touches the CPU.
+
+Measured on the Go, at Bridge's own advertised quilt for the panel - 4092x4092,
+11x6 = 66 views of 372x682 - the cube holds ~85 fps, about 1.4 Gpixel/s of
+view rasterization. `--views` and `--quilt` trade view count against
+resolution; `--focal` moves the zero-parallax plane, which is the framing
+knob and the depth knob at once.
+
+    cargo run --release -p lkg-cube -- --views 3x3 --quilt 1116x2046 \
+        --dump /tmp/quilt.png
+
+`--dump` renders one frame at a fixed three-quarter pose and writes the quilt
+back out as a PNG. It exists because the failure modes of this display all
+look the same from the sofa - "the cube is inside out" is inverted view
+order, inverted culling, or nothing but a framing accident, and only one of
+them survives being looked at as a flat image.
+
+It has already earned its keep. The cube did render inside out, and none of
+the plausible explanations was the cause: the front faces were being culled
+and the interior drawn. Three faces meeting at a corner look identical
+whether it is the near corner or the far one, so the dump alone would not
+have shown it either - what did was giving opposite faces complementary
+hues, so a quilt full of the wrong three colours is unambiguous. The winding
+sign was measured correctly by a unit test and then paired with the wrong
+`VkFrontFace` on a spec argument; the test now records that the pairing is
+empirical.
+
+A cube that reads as a hollow box being looked *into* rather than a solid
+being looked *at* can also be inverted depth - the far face reaching one eye
+before the near one. `--invert` reflects the view order and is the one-flag
+test for that. Framing causes the same impression again on its own: a cube
+large enough to be clipped by both frustum walls loses the convexity cue and
+flips, which is why the default is sized by a test
+(`the_default_framing_keeps_the_cube_on_screen`) rather than by eye - worst
+case across the spin and both ends of the cone is 0.76 of the half-frame.
+
+The camera math is the piece none of the rest of the repo needed:
+`lkg-core::camera`. Views are sheared frusta, not rotated cameras - the
+camera slides along its right vector and the projection shears back onto the
+focal plane. Toe-in instead gives every view its own vertical keystone, which
+survives a screenshot and falls apart in the hand. `viewCone` is the only
+calibration field `derive()` does not carry through, because it is the only
+one a *producer* needs and a consumer does not.
 
 ## Live quilt streams (lkg-bridged extension)
 

@@ -1,0 +1,20 @@
+[package]
+name = "lkg-cube"
+version = "0.1.0"
+description = "Spinning-cube demo: a live scene rendered straight into the quilt"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+lkg-core = { path = "../lkg-core" }
+lkg-display = { path = "../lkg-display" }
+ash = "0.38"
+bytemuck = { version = "1", features = ["derive"] }
+# The same glam the kallos apps use, and reached through the same
+# `camera::rh::proj::vulkan` helpers, so the clip-space conventions here and
+# in an application that borrows this code cannot quietly disagree.
+glam = "0.33"
+# One non-blocking poll of the Wayland fd per frame; the demo animates, so it
+# must never block waiting for an event that is not coming.
+libc = "0.2"

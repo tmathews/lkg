@@ -118,7 +118,10 @@ fn main() {
     let (mut w, mut h) = platform
         .wait_configured((derived.screen_w as i32, derived.screen_h as i32))
         .expect("configure");
-    println!("surface {w}x{h} on {}", target.as_deref().unwrap_or("window"));
+    // `windowed` really is windowed now, so the banner must not claim the
+    // panel just because one was found.
+    let placement = if windowed { None } else { target.as_deref() };
+    println!("surface {w}x{h} on {}", placement.unwrap_or("window"));
     let blank_layout = QuiltLayout { columns: 1, rows: 1, view_width: 1, view_height: 1 };
     let (display_ptr, surface_ptr) = platform.vk_ptrs();
     let mut renderer = unsafe {
@@ -141,12 +144,6 @@ fn main() {
         .expect("vulkan init")
     };
     unsafe { renderer.draw().expect("draw") };
-    platform.reassert_fullscreen();
-    // kosmos (and others) may re-place the window on the focused output
-    // after mapping, clobbering the request - keep re-asserting until a
-    // configure arrives at the panel's own size.
-    let want = (derived.screen_w as i32, derived.screen_h as i32);
-    let mut fullscreen_tries = 0u32;
 
     // Protocol thread -> render loop handoff: a slot plus a wake pipe.
     let slot: Arc<Mutex<Option<Job>>> = Arc::new(Mutex::new(None));
@@ -221,11 +218,6 @@ fn main() {
             if nw > 0 && nh > 0 && (nw != w || nh != h) {
                 (w, h) = (nw, nh);
                 unsafe { renderer.resize(w as u32, h as u32).expect("resize") };
-            }
-            if platform.fullscreen_output.is_some() && (w, h) != want && fullscreen_tries < 10 {
-                fullscreen_tries += 1;
-                println!("configured {w}x{h}, want {}x{} - re-asserting fullscreen ({fullscreen_tries})", want.0, want.1);
-                platform.reassert_fullscreen();
             }
             unsafe { renderer.draw().expect("draw") };
         }
