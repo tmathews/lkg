@@ -27,9 +27,30 @@
 //!
 //! Note `1.0 - mod(...)` is unconditional there; Bridge folds `invView`
 //! into the uniforms it uploads rather than branching in the shader.
+//! Measured against Bridge's real Go output (`bridge-reference-4x4.png`),
+//! that fold nets out to **no reflection at all**: reflecting z for
+//! invView=1 reverses the physical view progression (every center offset of
+//! the reflected family stays at the ~21-MAE zero-overlap plateau), while
+//! the forward order plus [`INV_VIEW_PHASE`] drops to MAE ~9.9 with a
+//! monotone tone map - the residual is the capture's tone curve, not
+//! geometry. In the hand the reflected order is "sweeps the wrong way, too
+//! fast, snaps through other angles".
 
 use crate::calibration::Derived;
 use crate::quilt::Quilt;
+
+/// The constant view-phase Bridge's invView=1 uniform fold leaves behind,
+/// in fractions of a lenticular cycle.
+///
+/// Applied as `z -= INV_VIEW_PHASE` (equivalently `center + 75/256`).
+/// Fitted by sweeping center offsets of the forward (non-reflected) mapping
+/// against `bridge-reference-4x4.png`: minimum at 75/256 (MAE 9.90; broad
+/// minimum over 74..77/256; one view of a 4x4 quilt is 16/256). A constant
+/// phase only sets where the view sequence wraps inside the cone - get it
+/// wrong and the wrap snap sits off-axis instead of at the cone edge - and
+/// per-unit `center` calibration absorbs small errors. Measured on the Go,
+/// the only panel that sets `inv_view` today.
+pub const INV_VIEW_PHASE: f64 = 75.0 / 256.0;
 
 /// Which value Bridge puts in the shader's `slope` uniform.
 ///
@@ -102,10 +123,12 @@ pub fn composite_rgba_with(d: &Derived, quilt: &Quilt, opt: &Options, out: &mut 
                 if opt.half_view_offset {
                     z += 0.5 / total;
                 }
-                z = z.rem_euclid(1.0);
                 if d.inv_view {
-                    z = 1.0 - z;
+                    // NOT a reflection - see INV_VIEW_PHASE. Subtracted:
+                    // the fit shifted `center`, which enters z negatively.
+                    z -= INV_VIEW_PHASE;
                 }
+                z = z.rem_euclid(1.0);
 
                 let scaled = z * total;
                 let view1 = scaled.floor();

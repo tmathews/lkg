@@ -21,9 +21,12 @@ layout(push_constant) uniform PC {
     float subp;          // one RGB subpixel step, already scaled by pitch
     float center;
     float slope;         // raw calibration slope, for --y-term raw
-    uint  flags;         // 1 invView | 2 flipX | 4 flipY | 8 flipSubp
+    uint  flags;         // 1 invView (forward order + phase, NOT a
+                         //   reflection - see INV_VIEW_PHASE)
+                         // 2 flipX | 4 flipY | 8 flipSubp
                          // 16 raw slope as y term | 32 no view blend
                          // 64 half-view offset
+                         // 128 reflect view order (client quilt invert)
     uint  cols;
     uint  rows;
     uint  total;
@@ -44,6 +47,13 @@ vec3 sample_view(uint view, float u, float v) {
     return texelFetch(u_quilt, ivec2(int(x), int(y)), 0).rgb;
 }
 
+// Bridge folds invView=1 into its uniforms; measured against its real Go
+// output that nets to the FORWARD view order plus this constant phase.
+// Reflecting z here instead reverses the physical view progression
+// ("sweeps the wrong way / too fast, snaps through other angles").
+// Keep in sync with lkg_core::lenticular::INV_VIEW_PHASE.
+const float INV_VIEW_PHASE = 0.29296875; // 75/256
+
 void main() {
     float u = v_uv.x;
     float v = 1.0 - v_uv.y;                       // v = 0 at the bottom
@@ -57,8 +67,9 @@ void main() {
     for (int i = 0; i < 3; i++) {
         float z = (u + v * y_coeff) * pc.pitch - pc.center + float(i) * pc.subp;
         if ((pc.flags & 64u) != 0u) z += 0.5 / total;
+        if ((pc.flags & 1u) != 0u) z -= INV_VIEW_PHASE;
         z = fract(z);
-        if ((pc.flags & 1u) != 0u) z = 1.0 - z;
+        if ((pc.flags & 128u) != 0u) z = 1.0 - z;
 
         float scaled = z * total;
         float view1 = floor(scaled);

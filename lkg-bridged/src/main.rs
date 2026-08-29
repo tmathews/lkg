@@ -115,7 +115,6 @@ fn main() {
                 if y_term_raw { pc.flags |= 16; }
                 if no_blend { pc.flags |= 32; }
                 if half_offset { pc.flags |= 64; }
-    if half_offset { pc.flags |= 64; }
                 pc
             },
         )
@@ -359,7 +358,7 @@ fn handle(
             let layout = QuiltLayout { columns: vx, rows: vy, view_width: bw / vx, view_height: bh / vy };
             let mut pc = push_constants(derived, &layout);
             if invert != 0 {
-                pc.flags ^= 1; // toggle invView
+                pc.flags |= 128; // client asks for the reflected view order
             }
             pc.flags |= shader_flags;
             println!("show: {bw}x{bh} quilt, {vx}x{vy} = {} views", vx * vy);

@@ -243,7 +243,9 @@ pub struct Pc {
     pub center: f32,
     /// Raw calibration slope; used when the caller selects the raw y-term.
     pub slope: f32,
-    /// 1 invView | 2 flipX | 4 flipY | 8 flipSubp
+    /// 1 invView (forward-order phase, not a reflection) | 2 flipX
+    /// | 4 flipY | 8 flipSubp | 128 reflect view order (client invert);
+    /// 16/32/64 are the A/B flags, see lenticular.frag.
     pub flags: u32,
     pub cols: u32,
     pub rows: u32,

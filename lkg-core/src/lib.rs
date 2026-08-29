@@ -18,5 +18,5 @@ pub mod quilt;
 
 pub use calibration::{from_edid, Calibration, Derived};
 pub use discover::{panels, Panel};
-pub use lenticular::{composite_rgba, composite_rgba_with, Options, YTerm};
+pub use lenticular::{composite_rgba, composite_rgba_with, Options, YTerm, INV_VIEW_PHASE};
 pub use quilt::{Quilt, QuiltLayout};
