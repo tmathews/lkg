@@ -1,0 +1,16 @@
+[package]
+name = "lkg-display"
+version = "0.1.0"
+description = "Wayland + Vulkan lenticular renderer for Looking Glass displays"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+lkg-core = { path = "../lkg-core" }
+ash = "0.38"
+bytemuck = { version = "1", features = ["derive"] }
+png = "0.17"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client"] }

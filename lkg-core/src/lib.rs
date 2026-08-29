@@ -12,9 +12,11 @@
 //! Looking Glass Bridge 2.6.3 output.
 
 pub mod calibration;
+pub mod discover;
 pub mod lenticular;
 pub mod quilt;
 
 pub use calibration::{Calibration, Derived};
+pub use discover::{panels, Panel};
 pub use lenticular::composite_rgba;
 pub use quilt::{Quilt, QuiltLayout};
