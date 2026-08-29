@@ -102,12 +102,21 @@ fn main() {
         None => panels.first(),
     };
     let (cal, cal_source) =
-        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).expect("calibration");
+        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
     if let Some(w) = cal_source.warning() {
         eprintln!("warning: {w}");
     }
     println!("calibration: {} (from {cal_source})", cal.serial);
     let derived = cal.derive();
+    // What `init`/`info` will advertise as `defaultQuilt`. A client that
+    // trusts it renders this shape, so a stand-in is worth saying out loud.
+    let (default_quilt, quilt_source) = lkg_core::default_quilt(&cal);
+    if let Some(w) = quilt_source.warning() {
+        eprintln!("warning: {w}");
+    }
     // Clients receive the calibration verbatim, so serve what we resolved.
     let cal_json = cal.to_json();
 
@@ -165,8 +174,7 @@ fn main() {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     {
         let slot = slot.clone();
-        let reply_template =
-            device_reply(&cal_json, &cal.serial, derived.aspect, lkg_core::default_quilt(&cal));
+        let reply_template = device_reply(&cal_json, &cal.serial, derived.aspect, default_quilt);
         let derived = derived;
         let url_thread = url.clone();
         std::thread::spawn(move || {

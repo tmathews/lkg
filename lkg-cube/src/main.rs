@@ -85,7 +85,10 @@ fn main() {
         None => panels.first(),
     };
     let (cal, cal_source) =
-        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).expect("calibration");
+        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
     if let Some(w) = cal_source.warning() {
         eprintln!("warning: {w}");
     }
@@ -93,7 +96,13 @@ fn main() {
     let derived = cal.derive();
 
     // Whatever the flags did not pin comes from the panel's default quilt.
-    let default = lkg_core::default_quilt(&cal);
+    // Only warn about a stand-in shape if a flag did not replace it anyway.
+    let (default, quilt_source) = lkg_core::default_quilt(&cal);
+    if views.is_none() || quilt.is_none() {
+        if let Some(w) = quilt_source.warning() {
+            eprintln!("warning: {w}");
+        }
+    }
     let (cols, rows) = views.unwrap_or((default.columns, default.rows));
     let (qw, qh) = quilt.unwrap_or((default.width(), default.height()));
     assert!(cols > 0 && rows > 0, "--views needs non-zero columns and rows");

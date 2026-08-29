@@ -46,7 +46,10 @@ fn main() {
         None => panels.first(),
     };
     let (cal, cal_source) =
-        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).expect("calibration");
+        lkg_core::resolve_calibration(calibration_path.as_deref(), panel).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
     if let Some(w) = cal_source.warning() {
         eprintln!("warning: {w}");
     }

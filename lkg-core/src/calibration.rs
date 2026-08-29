@@ -72,7 +72,7 @@ impl Calibration {
     pub fn from_json(json: &str) -> Result<Calibration, String> {
         let raw: RawCalibration =
             serde_json::from_str(json).map_err(|e| format!("calibration JSON: {e}"))?;
-        Ok(Calibration {
+        let cal = Calibration {
             dpi: raw.dpi.value,
             pitch: raw.pitch.value,
             slope: raw.slope.value,
@@ -87,7 +87,38 @@ impl Calibration {
             screen_h: raw.screen_h.value,
             serial: raw.serial,
             config_version: raw.config_version,
-        })
+        };
+        cal.validate()?;
+        Ok(cal)
+    }
+
+    /// Reject a calibration whose numbers [`derive`](Self::derive) cannot
+    /// use.
+    ///
+    /// Every field here is a divisor or a factor of the lenticular mapping,
+    /// and a zero in any of them fails quietly rather than loudly: a zero
+    /// `slope` makes `tilt` infinite, a zero `pitch` or `dpi` collapses the
+    /// mapping so every subpixel selects the same view. Both reach the
+    /// shader as uniforms and show up as a dead or garbage panel, a long way
+    /// from the cause.
+    ///
+    /// This is not hypothetical for the EDID path: `pitch` and `slope` come
+    /// from an *optional* descriptor, and a panel that does not carry one
+    /// reads as zero rather than as absent.
+    pub fn validate(&self) -> Result<(), String> {
+        let checks = [
+            ("slope", self.slope),
+            ("pitch", self.pitch),
+            ("DPI", self.dpi),
+            ("screenW", self.screen_w),
+            ("screenH", self.screen_h),
+        ];
+        for (name, v) in checks {
+            if !v.is_finite() || v == 0.0 {
+                return Err(format!("calibration {name} is {v}, which derive() cannot use"));
+            }
+        }
+        Ok(())
     }
 
     /// Compute the values the lenticular pass consumes.
@@ -179,6 +210,13 @@ impl Calibration {
 ///
 /// Returns `None` for a resolution this table does not know; dumping the
 /// calibration from Bridge on such a panel is how a new row gets added.
+///
+/// Also `None` when the EDID did not actually carry usable per-unit values.
+/// `pitch` and `slope` live in an *optional* descriptor, so
+/// [`crate::panels`] reports zero for a panel that omits it - indistinguishable
+/// from a real reading until [`Calibration::validate`] rejects it. Falling
+/// back to the built-in calibration is wrong but visible; deriving from a
+/// zero slope is wrong and silent.
 pub fn from_edid(
     serial: &str,
     width: u32,
@@ -194,7 +232,7 @@ pub fn from_edid(
         (1440, 2560) => (491.0, 54.0, 1.0, 0.0),
         _ => return None,
     };
-    Some(Calibration {
+    let cal = Calibration {
         dpi,
         pitch: pitch as f64,
         slope: slope as f64,
@@ -209,7 +247,8 @@ pub fn from_edid(
         screen_h: height as f64,
         serial: serial.to_string(),
         config_version: "3.0".to_string(),
-    })
+    };
+    cal.validate().ok().map(|()| cal)
 }
 
 /// The calibration this crate was developed against, as dumped from Bridge
@@ -318,6 +357,40 @@ mod tests {
         assert_eq!(c.screen_w, 1440.0);
         assert_eq!(c.screen_h, 2560.0);
         assert!((c.slope - -6.607852458953857).abs() < 1e-12);
+    }
+
+    /// `pitch`/`slope` come from an optional EDID descriptor, so a panel
+    /// that omits it reports zero - which is a Go-sized panel with no
+    /// calibration, not a Go. Deriving from it gives `tilt = inf`.
+    #[test]
+    fn edid_without_calibration_is_rejected() {
+        // Same size and serial as the real Go, but the descriptor was absent.
+        assert!(
+            from_edid("LKG-E15357", 1440, 2560, 0.0, 0.0, 0.0).is_none(),
+            "zero pitch and slope must not pass as calibration"
+        );
+        // One missing field is enough.
+        assert!(from_edid("LKG-E15357", 1440, 2560, 80.73, 0.0, 0.78).is_none(), "zero slope");
+        assert!(from_edid("LKG-E15357", 1440, 2560, 0.0, -7.68, 0.78).is_none(), "zero pitch");
+        // The real values still resolve.
+        assert!(from_edid("LKG-E15357", 1440, 2560, 80.73, -7.68, 0.78).is_some());
+    }
+
+    /// The same guard on the file path: a hand-edited or truncated
+    /// calibration must fail at parse, not as infinities in the shader.
+    #[test]
+    fn json_with_an_unusable_number_is_rejected() {
+        for (field, bad) in [("slope", "0.0"), ("pitch", "0.0"), ("DPI", "0.0"), ("screenW", "0.0")]
+        {
+            let json = GO.replace(
+                &format!("\"{field}\": {{\"value\": "),
+                &format!("\"{field}\": {{\"value\": {bad}, \"unused\": "),
+            );
+            let err = Calibration::from_json(&json)
+                .expect_err(&format!("{field} = {bad} must be rejected"));
+            assert!(err.contains(field), "{field}: {err}");
+        }
+        assert!(Calibration::from_json(GO).is_ok(), "the real calibration still parses");
     }
 
     /// The EDID-derived calibration must equal what Bridge reports for the

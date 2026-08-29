@@ -25,25 +25,52 @@ impl QuiltLayout {
     }
 }
 
+/// Where a [`default_quilt`] shape came from.
+///
+/// Parallel to [`crate::CalibrationSource`], and for the same reason: the
+/// caller needs a shape either way, so the fallback has to be visible rather
+/// than merely correct-looking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuiltSource {
+    /// The model's own default quilt, as Bridge advertises it.
+    Model,
+    /// The model is not in the table; the Go's shape stands in.
+    Fallback { width: u32, height: u32 },
+}
+
+impl QuiltSource {
+    /// What the operator should be told when the shape is a stand-in.
+    /// `None` when it is the panel's own.
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            QuiltSource::Fallback { width, height } => Some(format!(
+                "no default quilt known for a {width}x{height} panel; using the Go's"
+            )),
+            QuiltSource::Model => None,
+        }
+    }
+}
+
 /// The quilt shape Bridge advertises for this panel as its `defaultQuilt`.
 ///
-/// Per-*model*, like the rest of the optics table in
-/// [`crate::calibration::from_edid`], and keyed the same way - on the native
-/// resolution. `lkg-bridged` reports this to clients and `lkg-cube` renders
-/// it, so the shape a client is told to produce and the shape this workspace
-/// produces are the same number in one place.
+/// Per-*model*, like the optics table in [`crate::calibration::from_edid`],
+/// and keyed the same way - on the native resolution. `lkg-bridged` reports
+/// this to clients and `lkg-cube` renders it, so the shape a client is told
+/// to produce and the shape this workspace produces are one number in one
+/// place.
 ///
-/// Unknown models get the Go's shape, which is the same fallback
-/// [`crate::resolve_calibration`] already makes for their calibration.
-pub fn default_quilt(cal: &crate::Calibration) -> QuiltLayout {
-    let (w, h, columns, rows) = match (cal.screen_w as u32, cal.screen_h as u32) {
-        // Go (portrait 1440x2560): 11x6 = 66 views of 372x682.
-        (1440, 2560) => (4092, 4092, 11, 6),
-        // Unknown model: the Go's shape, the same fallback
-        // `resolve_calibration` makes for such a panel's calibration.
-        _ => (4092, 4092, 11, 6),
+/// An unknown model still gets a shape - the protocol has to advertise
+/// *something* and the cube has to render *something* - but it comes back
+/// tagged [`QuiltSource::Fallback`] so the caller can say so.
+pub fn default_quilt(cal: &crate::Calibration) -> (QuiltLayout, QuiltSource) {
+    let size = (cal.screen_w as u32, cal.screen_h as u32);
+    // Go (portrait 1440x2560): 11x6 = 66 views of 372x682.
+    const GO: (u32, u32, u32, u32) = (4092, 4092, 11, 6);
+    let (source, (w, h, columns, rows)) = match size {
+        (1440, 2560) => (QuiltSource::Model, GO),
+        (width, height) => (QuiltSource::Fallback { width, height }, GO),
     };
-    QuiltLayout { columns, rows, view_width: w / columns, view_height: h / rows }
+    (QuiltLayout { columns, rows, view_width: w / columns, view_height: h / rows }, source)
 }
 
 /// A quilt: tightly packed RGBA8 pixels plus their layout.
@@ -103,11 +130,29 @@ mod tests {
     fn the_go_default_quilt_is_bridges() {
         let cal = crate::Calibration::from_json(crate::DEFAULT_CALIBRATION).unwrap();
         assert_eq!((cal.screen_w as u32, cal.screen_h as u32), (1440, 2560), "the Go");
-        let q = default_quilt(&cal);
+        let (q, source) = default_quilt(&cal);
+        assert_eq!(source, QuiltSource::Model, "the Go is in the table");
+        assert_eq!(source.warning(), None);
         assert_eq!((q.width(), q.height()), (4092, 4092), "quiltX/quiltY");
         assert_eq!((q.columns, q.rows), (11, 6), "tileX/tileY");
         assert_eq!(q.total_views(), 66);
         assert_eq!((q.view_width, q.view_height), (372, 682));
+    }
+
+    /// An unknown model still gets a usable shape - `lkg-bridged` has to
+    /// advertise one - but it must not pass for that panel's own.
+    #[test]
+    fn an_unknown_model_gets_a_flagged_fallback() {
+        let mut cal = crate::Calibration::from_json(crate::DEFAULT_CALIBRATION).unwrap();
+        cal.screen_w = 1536.0; // a Portrait, not in the table
+        cal.screen_h = 2048.0;
+        let (q, source) = default_quilt(&cal);
+        assert_eq!(source, QuiltSource::Fallback { width: 1536, height: 2048 });
+        let warning = source.warning().expect("a fallback must be reportable");
+        assert!(warning.contains("1536x2048"), "{warning}");
+        // Still a coherent layout, so callers can render it regardless.
+        assert_eq!(q.width() % q.columns, 0);
+        assert_eq!(q.height() % q.rows, 0);
     }
 
     #[test]

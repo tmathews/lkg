@@ -24,4 +24,4 @@ pub use calibration::{
 pub use camera::{view_offsets, ViewOffsets};
 pub use discover::{panels, Panel};
 pub use lenticular::{composite_rgba, composite_rgba_with, Options, YTerm, INV_VIEW_PHASE};
-pub use quilt::{default_quilt, Quilt, QuiltLayout};
+pub use quilt::{default_quilt, Quilt, QuiltLayout, QuiltSource};
