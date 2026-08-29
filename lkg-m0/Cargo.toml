@@ -1,0 +1,11 @@
+[package]
+name = "lkg-m0"
+version = "0.1.0"
+description = "Milestone 0: CPU lenticular compositor validated against Looking Glass Bridge"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+lkg-core = { path = "../lkg-core" }
+png = "0.17"

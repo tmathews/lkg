@@ -1,0 +1,20 @@
+//! Looking Glass lightfield display fundamentals.
+//!
+//! This crate owns everything about the display that is *not* graphics or
+//! transport: the factory calibration and the values derived from it, quilt
+//! geometry, the lenticular mapping from screen subpixels to quilt views, and
+//! (eventually) device discovery and HID calibration reads.
+//!
+//! It deliberately has no GPU or Wayland dependencies so that renderers,
+//! daemons, and offline tools can all share it. The lenticular math here is a
+//! straight port of the derivation Looking Glass's own client library
+//! (pylightio) performs on the calibration JSON, validated pixel-wise against
+//! Looking Glass Bridge 2.6.3 output.
+
+pub mod calibration;
+pub mod lenticular;
+pub mod quilt;
+
+pub use calibration::{Calibration, Derived};
+pub use lenticular::composite_rgba;
+pub use quilt::{Quilt, QuiltLayout};

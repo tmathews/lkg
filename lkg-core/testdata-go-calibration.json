@@ -1,0 +1,43 @@
+{
+  "DPI": {
+    "value": 491.0
+  },
+  "center": {
+    "value": 0.7842040061950684
+  },
+  "configVersion": "3.0",
+  "flipImageX": {
+    "value": 0.0
+  },
+  "flipImageY": {
+    "value": 0.0
+  },
+  "flipSubp": {
+    "value": 0.0
+  },
+  "fringe": {
+    "value": 0.0
+  },
+  "invView": {
+    "value": 1.0
+  },
+  "pitch": {
+    "value": 80.73130798339844
+  },
+  "screenH": {
+    "value": 2560.0
+  },
+  "screenW": {
+    "value": 1440.0
+  },
+  "serial": "LKG-E15357",
+  "slope": {
+    "value": -6.607852458953857
+  },
+  "verticalAngle": {
+    "value": 0.0
+  },
+  "viewCone": {
+    "value": 54.0
+  }
+}
