@@ -61,18 +61,21 @@ fn main() {
         }
     }
 
-    let cal_json = match &calibration_path {
-        Some(p) => std::fs::read_to_string(p).expect("read calibration"),
-        None => DEFAULT_CALIBRATION.to_string(),
-    };
-    let cal = Calibration::from_json(&cal_json).expect("parse calibration");
-    let derived = cal.derive();
-
     let panels = lkg_core::panels();
     for p in &panels {
-        println!("panel: {} on {}", p.name, p.connector);
+        println!("panel: {} on {} ({}x{})", p.name, p.connector, p.width, p.height);
     }
-    let target = connector_override.or_else(|| panels.first().map(|p| p.connector.clone()));
+    let panel = match &connector_override {
+        Some(c) => panels.iter().find(|p| &p.connector == c),
+        None => panels.first(),
+    };
+    let (cal, cal_source) = resolve_calibration(calibration_path.as_deref(), panel);
+    println!("calibration: {} (from {cal_source})", cal.serial);
+    let derived = cal.derive();
+    // Clients receive the calibration verbatim, so serve what we resolved.
+    let cal_json = cal.to_json();
+
+    let target = connector_override.clone().or_else(|| panels.first().map(|p| p.connector.clone()));
     if target.is_none() && !windowed {
         eprintln!("no Looking Glass panel found; use --connector or --windowed");
         std::process::exit(1);
@@ -113,16 +116,32 @@ fn main() {
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }, 0);
     let (pipe_r, pipe_w) = (fds[0], fds[1]);
 
+    // Wait for the socket to actually bind before claiming to listen -
+    // the bind can fail (a stale Bridge still holding it is the common
+    // case) and a premature banner sends you hunting the wrong bug.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     {
         let slot = slot.clone();
         let reply_template = device_reply(&cal_json, &cal.serial, derived.aspect);
         let derived = derived;
         let url_thread = url.clone();
         std::thread::spawn(move || {
-            serve(&url_thread, slot, pipe_w, reply_template, derived);
+            serve(&url_thread, slot, pipe_w, reply_template, derived, ready_tx);
         });
     }
-    println!("listening on {url}");
+    match ready_rx.recv() {
+        Ok(Ok(())) => println!("listening on {url}"),
+        Ok(Err(e)) => {
+            eprintln!("cannot listen on {url}: {e}");
+            eprintln!("is Looking Glass Bridge (or another lkg-bridged) still running?");
+            eprintln!("note: Bridge ignores SIGTERM - `pkill -9 -f LookingGlassBridge`");
+            std::process::exit(1);
+        }
+        Err(_) => {
+            eprintln!("protocol thread died during startup");
+            std::process::exit(1);
+        }
+    }
 
     // Event loop: wake on Wayland events or on a new quilt.
     loop {
@@ -219,13 +238,20 @@ fn serve(
     pipe_w: i32,
     reply_template: serde_json::Value,
     derived: lkg_core::Derived,
+    ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
-    let socket = nng::Socket::new(nng::Protocol::Rep0).expect("nng socket");
-    socket.listen(url).unwrap_or_else(|e| {
-        eprintln!("cannot listen on {url}: {e}");
-        eprintln!("is Looking Glass Bridge (or another lkg-bridged) still running?");
-        std::process::exit(1);
-    });
+    let socket = match nng::Socket::new(nng::Protocol::Rep0) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(e.to_string()));
+            return;
+        }
+    };
+    if let Err(e) = socket.listen(url) {
+        let _ = ready.send(Err(e.to_string()));
+        return;
+    }
+    let _ = ready.send(Ok(()));
     let ok = cbor_encode(&serde_json::json!({"error": 0}));
     loop {
         let msg = match socket.recv() {
@@ -368,4 +394,31 @@ fn decode_bmp(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         }
     }
     Ok((width, height, rgba))
+}
+
+/// Where the calibration came from, for the startup banner.
+fn resolve_calibration(
+    path: Option<&str>,
+    panel: Option<&lkg_core::Panel>,
+) -> (lkg_core::Calibration, &'static str) {
+    if let Some(p) = path {
+        let json = std::fs::read_to_string(p).expect("read calibration");
+        return (Calibration::from_json(&json).expect("parse calibration"), "file");
+    }
+    // The panel's own EDID carries pitch/slope/center; the rest is
+    // per-model. No vendor software needed.
+    if let Some(p) = panel {
+        if let Some(c) = lkg_core::from_edid(&p.name, p.width, p.height, p.pitch, p.slope, p.center)
+        {
+            return (c, "EDID");
+        }
+        eprintln!(
+            "warning: unknown panel model {}x{}; falling back to built-in calibration",
+            p.width, p.height
+        );
+    }
+    (
+        Calibration::from_json(DEFAULT_CALIBRATION).expect("built-in calibration"),
+        "built-in fallback",
+    )
 }

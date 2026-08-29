@@ -25,11 +25,16 @@ fn main() {
     let cols: u32 = positional[1].parse().expect("cols");
     let rows: u32 = positional[2].parse().expect("rows");
 
-    let cal_json = match &calibration_path {
-        Some(p) => std::fs::read_to_string(p).expect("read calibration"),
-        None => DEFAULT_CALIBRATION.to_string(),
+    let panels = lkg_core::panels();
+    for p in &panels {
+        println!("panel: {} on {} ({}x{})", p.name, p.connector, p.width, p.height);
+    }
+    let panel = match &connector_override {
+        Some(c) => panels.iter().find(|p| &p.connector == c),
+        None => panels.first(),
     };
-    let cal = Calibration::from_json(&cal_json).expect("parse calibration");
+    let (cal, cal_source) = resolve_calibration(calibration_path.as_deref(), panel);
+    println!("calibration: {} (from {cal_source})", cal.serial);
     let derived = cal.derive();
 
     let (quilt_w, quilt_h, quilt_rgba) = read_png(&positional[0]);
@@ -42,13 +47,7 @@ fn main() {
     assert_eq!(layout.width(), quilt_w, "png width not divisible into {cols} columns");
     assert_eq!(layout.height(), quilt_h, "png height not divisible into {rows} rows");
 
-    let target = connector_override.or_else(|| {
-        let found = lkg_core::panels();
-        for p in &found {
-            println!("panel: {} on {}", p.name, p.connector);
-        }
-        found.first().map(|p| p.connector.clone())
-    });
+    let target = connector_override.clone().or_else(|| panels.first().map(|p| p.connector.clone()));
     if target.is_none() && !windowed {
         eprintln!("no Looking Glass panel found; use --connector or --windowed");
         std::process::exit(1);
@@ -97,4 +96,31 @@ fn main() {
         }
     }
     unsafe { renderer.destroy() };
+}
+
+/// Where the calibration came from, for the startup banner.
+fn resolve_calibration(
+    path: Option<&str>,
+    panel: Option<&lkg_core::Panel>,
+) -> (lkg_core::Calibration, &'static str) {
+    if let Some(p) = path {
+        let json = std::fs::read_to_string(p).expect("read calibration");
+        return (Calibration::from_json(&json).expect("parse calibration"), "file");
+    }
+    // The panel's own EDID carries pitch/slope/center; the rest is
+    // per-model. No vendor software needed.
+    if let Some(p) = panel {
+        if let Some(c) = lkg_core::from_edid(&p.name, p.width, p.height, p.pitch, p.slope, p.center)
+        {
+            return (c, "EDID");
+        }
+        eprintln!(
+            "warning: unknown panel model {}x{}; falling back to built-in calibration",
+            p.width, p.height
+        );
+    }
+    (
+        Calibration::from_json(DEFAULT_CALIBRATION).expect("built-in calibration"),
+        "built-in fallback",
+    )
 }

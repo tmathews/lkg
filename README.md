@@ -23,6 +23,35 @@ monitor; fullscreen-on-output is re-asserted until the configure matches the
 panel size, but a compositor-side rule for app_id `lkg-display` is the real
 fix.
 
+## Calibration lives in the EDID
+
+The panel's factory calibration is carried in its own EDID, so no vendor
+software is needed to bootstrap a machine:
+
+| Value | Where |
+|---|---|
+| `center` | bytes 12..16, the nominal "serial number" field, as LE f32 |
+| `pitch`, `slope` | base64 in the 0xFF serial descriptor -> two LE f32 |
+| `screenW`, `screenH` | first detailed timing descriptor |
+| `serial` | 0xFC display-name descriptor |
+
+Everything else (DPI, viewCone, flips) is per-model, not per-unit, and comes
+from a small table keyed on resolution in `lkg-core::calibration`.
+
+Found by `LD_PRELOAD`ing `hidspy.c` over Bridge and logging its hidapi
+traffic: Bridge only ever asks the panel for a firmware version
+(`{"cmd":"VERG","rid":1}` over a 3-byte HID header), never for calibration.
+Verified field-by-field: what `lkg-bridged` serves from the EDID matches
+Bridge's own calibration exactly, all 15 fields.
+
+## HID protocol (informational)
+
+Bridge's HID traffic is JSON in a 3-byte frame (`45 05 07`), terminated
+`\r`: request `{"cmd":"VERG","rid":1}`, reply
+`{"cmd":"VERG","rid":1,"ack":3}`. `FVER` also appears in the binary. Not
+needed for display - kept here because it is the only other thing the panel
+is known to answer.
+
 ## Protocol notes (captured from Bridge 2.6.3)
 
 - Transport: NNG Req0/Rep0 on `ipc:///tmp/holoplay-driver.ipc`.

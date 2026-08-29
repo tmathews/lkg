@@ -145,6 +145,70 @@ pub struct Derived {
     pub screen_h: u32,
 }
 
+impl Calibration {
+    /// Serialize back to the JSON shape clients expect (the `{"value": N}`
+    /// wrapping Bridge uses), so a daemon can serve what it resolved.
+    pub fn to_json(&self) -> String {
+        let v = |x: f64| format!("{{\"value\": {x}}}");
+        format!(
+            concat!(
+                "{{\"DPI\": {}, \"center\": {}, \"configVersion\": \"{}\", ",
+                "\"flipImageX\": {}, \"flipImageY\": {}, \"flipSubp\": {}, ",
+                "\"fringe\": {}, \"invView\": {}, \"pitch\": {}, ",
+                "\"screenH\": {}, \"screenW\": {}, \"serial\": \"{}\", ",
+                "\"slope\": {}, \"verticalAngle\": {}, \"viewCone\": {}}}"
+            ),
+            v(self.dpi), v(self.center), self.config_version,
+            v(self.flip_image_x), v(self.flip_image_y), v(self.flip_subp),
+            v(self.fringe), v(self.inv_view), v(self.pitch),
+            v(self.screen_h), v(self.screen_w), self.serial,
+            v(self.slope), v(0.0), v(self.view_cone),
+        )
+    }
+}
+
+/// Build a full [`Calibration`] from what the EDID carries.
+///
+/// The EDID holds the three per-unit values (pitch, slope, center) plus the
+/// panel size and serial. Everything else is per-*model* - the optics and
+/// panel geometry are the same across units - so it comes from a table
+/// keyed on resolution.
+///
+/// Returns `None` for a resolution this table does not know; dumping the
+/// calibration from Bridge on such a panel is how a new row gets added.
+pub fn from_edid(
+    serial: &str,
+    width: u32,
+    height: u32,
+    pitch: f32,
+    slope: f32,
+    center: f32,
+) -> Option<Calibration> {
+    // (screen_w, screen_h) -> (dpi, view_cone, inv_view, flip_subp)
+    // Go (portrait 1440x2560): every field verified bit-exact against what
+    // Bridge 2.6.3 reports for LKG-E15357.
+    let (dpi, view_cone, inv_view, flip_subp) = match (width, height) {
+        (1440, 2560) => (491.0, 54.0, 1.0, 0.0),
+        _ => return None,
+    };
+    Some(Calibration {
+        dpi,
+        pitch: pitch as f64,
+        slope: slope as f64,
+        center: center as f64,
+        view_cone,
+        inv_view,
+        flip_image_x: 0.0,
+        flip_image_y: 0.0,
+        flip_subp,
+        fringe: 0.0,
+        screen_w: width as f64,
+        screen_h: height as f64,
+        serial: serial.to_string(),
+        config_version: "3.0".to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +240,36 @@ mod tests {
         assert_eq!(c.screen_w, 1440.0);
         assert_eq!(c.screen_h, 2560.0);
         assert!((c.slope - -6.607852458953857).abs() < 1e-12);
+    }
+
+    /// The EDID-derived calibration must equal what Bridge reports for the
+    /// same panel - that equivalence is the whole basis for not needing
+    /// Bridge to bootstrap a new machine.
+    #[test]
+    fn edid_calibration_matches_bridge() {
+        // Values decoded from LKG-E15357's EDID: center from the
+        // serial-number field, pitch/slope from base64 in the 0xFF
+        // descriptor.
+        let from_edid = super::from_edid(
+            "LKG-E15357",
+            1440,
+            2560,
+            80.731_308,
+            -6.607_852_5,
+            0.784_204,
+        )
+        .expect("known model");
+        let from_bridge = Calibration::from_json(GO).unwrap();
+        assert_eq!(from_edid.derive(), from_bridge.derive());
+    }
+
+    /// to_json must round-trip: a daemon serves this to clients, so any
+    /// drift would hand them a subtly wrong calibration.
+    #[test]
+    fn to_json_round_trips() {
+        let c = Calibration::from_json(GO).unwrap();
+        let back = Calibration::from_json(&c.to_json()).expect("round trip parses");
+        assert_eq!(c, back);
     }
 
     #[test]

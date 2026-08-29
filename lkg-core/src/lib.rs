@@ -16,7 +16,7 @@ pub mod discover;
 pub mod lenticular;
 pub mod quilt;
 
-pub use calibration::{Calibration, Derived};
+pub use calibration::{from_edid, Calibration, Derived};
 pub use discover::{panels, Panel};
 pub use lenticular::composite_rgba;
 pub use quilt::{Quilt, QuiltLayout};
