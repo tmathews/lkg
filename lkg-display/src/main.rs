@@ -8,6 +8,8 @@ fn main() {
     let mut calibration_path = None;
     let mut connector_override = None;
     let mut windowed = false;
+    let mut y_term_raw = false;
+    let mut no_blend = false;
     let mut positional = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -15,11 +17,19 @@ fn main() {
             "--calibration" => calibration_path = it.next(),
             "--connector" => connector_override = it.next(),
             "--windowed" => windowed = true,
+            // Bridge's shader has a uniform named `slope` in the position
+            // the canonical formulation uses `tilt`; the binary does not
+            // reveal which it uploads and stills cannot tell them apart, so
+            // it is switchable and judged on the panel.
+            "--y-term" => {
+                y_term_raw = matches!(it.next().as_deref(), Some("raw"));
+            }
+            "--no-blend" => no_blend = true,
             _ => positional.push(a),
         }
     }
     if positional.len() != 3 {
-        eprintln!("usage: lkg-display <quilt.png> <cols> <rows> [--calibration f] [--connector NAME] [--windowed]");
+        eprintln!("usage: lkg-display <quilt.png> <cols> <rows> [--calibration f] [--connector NAME]\n       [--windowed] [--y-term tilt|raw] [--no-blend]");
         std::process::exit(2);
     }
     let cols: u32 = positional[1].parse().expect("cols");
@@ -64,7 +74,9 @@ fn main() {
     println!("surface {w}x{h}");
 
     let (display_ptr, surface_ptr) = platform.vk_ptrs();
-    let pc = push_constants(&derived, &layout);
+    let mut pc = push_constants(&derived, &layout);
+    if y_term_raw { pc.flags |= 16; }
+    if no_blend { pc.flags |= 32; }
     let mut renderer = unsafe {
         vk::Renderer::new(display_ptr, surface_ptr, w as u32, h as u32, quilt_w, quilt_h, &quilt_rgba, pc)
             .expect("vulkan init")

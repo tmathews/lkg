@@ -21,7 +21,9 @@ fn main() {
     let usage = "usage: lkg-m0 quilt <out.png> <cols> <rows>\n       \
                  lkg-m0 composite <cal.json> <quilt.png> <cols> <rows> <out.png>\n       \
                  lkg-m0 diff <a.png> <b.png> <diff.png>\n       \
-                 lkg-m0 tone <a.png> <b.png>";
+                 lkg-m0 tone <a.png> <b.png>\n       \
+                 lkg-m0 sweep <cal.json> <quilt.png> <cols> <rows> <bridge-capture.png>\n       \
+                 lkg-m0 period <image.png>";
     match args.get(1).map(String::as_str) {
         Some("quilt") if args.len() == 5 => {
             let (out, cols, rows) = (&args[2], parse(&args[3]), parse(&args[4]));
@@ -52,6 +54,90 @@ fn main() {
                 args[6], d.screen_w, d.screen_h, layout.total_views(),
                 cal.config_version, cal.serial
             );
+        }
+        // Try every combination of the ambiguous shader choices against a
+        // real Bridge capture, and report which reproduces it. Evidence
+        // beats reading uniform names.
+        Some("sweep") if args.len() == 7 => {
+            let cal_json = std::fs::read_to_string(&args[2]).expect("read calibration");
+            let d = Calibration::from_json(&cal_json).expect("calibration").derive();
+            let (qw, qh, qdata) = read_png(&args[3]);
+            let (cols, rows) = (parse(&args[4]), parse(&args[5]));
+            let layout = QuiltLayout {
+                columns: cols, rows,
+                view_width: qw / cols, view_height: qh / rows,
+            };
+            let quilt = Quilt::new(layout, &qdata).expect("quilt");
+            let (rw, rh, reference) = read_png(&args[6]);
+            assert_eq!((rw, rh), (d.screen_w, d.screen_h), "reference size");
+
+            let mut out = vec![0u8; rw as usize * rh as usize * 4];
+            let mut best: Option<(f64, String)> = None;
+            println!("{:<10} {:>6} {:>6}   {:>9}  {:>9}", "y_term", "blend", "half", "MAE", ">32");
+            for y_term in [lkg_core::YTerm::Tilt, lkg_core::YTerm::RawSlope] {
+                for view_blend in [true, false] {
+                    for half_view_offset in [true, false] {
+                        let opt = lkg_core::Options { y_term, view_blend, half_view_offset };
+                        lkg_core::composite_rgba_with(&d, &quilt, &opt, &mut out);
+                        let (mut sum, mut exceed) = (0u64, 0usize);
+                        let n = rw as usize * rh as usize;
+                        for p in 0..n {
+                            let mut e_max = 0u8;
+                            for c in 0..3 {
+                                let e = out[p * 4 + c].abs_diff(reference[p * 4 + c]);
+                                sum += e as u64;
+                                e_max = e_max.max(e);
+                            }
+                            if e_max > 32 { exceed += 1; }
+                        }
+                        let mae = sum as f64 / (n * 3) as f64;
+                        let label = format!("{y_term:?} blend={view_blend} half={half_view_offset}");
+                        println!("{:<10} {:>6} {:>6}   {:>9.3}  {:>8.2}%",
+                                 format!("{y_term:?}"), view_blend, half_view_offset,
+                                 mae, 100.0 * exceed as f64 / n as f64);
+                        if best.as_ref().map_or(true, |(b, _)| mae < *b) {
+                            best = Some((mae, label));
+                        }
+                    }
+                }
+            }
+            if let Some((mae, label)) = best {
+                println!("\nbest: {label}  (MAE {mae:.3})");
+            }
+        }
+        // Measure the lenticular period along a scanline by autocorrelation.
+        // This is what MAE cannot see: if our view pattern cycles over a
+        // shorter distance than Bridge's, the hologram sweeps faster in the
+        // hand and wraps early.
+        Some("period") if args.len() == 3 => {
+            let (w, h, img) = read_png(&args[2]);
+            let row = h / 2;
+            let line: Vec<f64> = (0..w as usize)
+                .map(|x| {
+                    let i = (row as usize * w as usize + x) * 4;
+                    (img[i] as f64 + img[i + 1] as f64 + img[i + 2] as f64) / 3.0
+                })
+                .collect();
+            let mean = line.iter().sum::<f64>() / line.len() as f64;
+            let centered: Vec<f64> = line.iter().map(|v| v - mean).collect();
+            let energy: f64 = centered.iter().map(|v| v * v).sum();
+            println!("scanline y={row}, {} px", w);
+            let mut best = (0usize, f64::MIN);
+            for lag in 2..40usize {
+                let corr: f64 = centered[..centered.len() - lag]
+                    .iter()
+                    .zip(&centered[lag..])
+                    .map(|(a, b)| a * b)
+                    .sum::<f64>()
+                    / energy;
+                if corr > best.1 {
+                    best = (lag, corr);
+                }
+                if lag <= 16 {
+                    println!("  lag {lag:2}px  corr {corr:+.4}");
+                }
+            }
+            println!("dominant period: {} px (corr {:+.4})", best.0, best.1);
         }
         Some("tone") if args.len() == 4 => {
             // For each source intensity bucket (16 buckets), the mean intensity

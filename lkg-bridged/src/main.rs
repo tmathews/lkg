@@ -45,6 +45,8 @@ fn main() {
     let mut calibration_path = None;
     let mut connector_override = None;
     let mut windowed = false;
+    let mut y_term_raw = false;
+    let mut no_blend = false;
     let mut url = SOCKET_URL.to_string();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -52,10 +54,18 @@ fn main() {
             "--calibration" => calibration_path = it.next(),
             "--connector" => connector_override = it.next(),
             "--windowed" => windowed = true,
+            // Bridge's shader has a uniform named `slope` in the position
+            // the canonical formulation uses `tilt`; the binary does not
+            // reveal which it uploads and stills cannot tell them apart, so
+            // it is switchable and judged on the panel.
+            "--y-term" => {
+                y_term_raw = matches!(it.next().as_deref(), Some("raw"));
+            }
+            "--no-blend" => no_blend = true,
             "--socket" => url = it.next().expect("--socket URL"),
             other => {
                 eprintln!("unknown argument {other}");
-                eprintln!("usage: lkg-bridged [--calibration f] [--connector NAME] [--windowed] [--socket URL]");
+                eprintln!("usage: lkg-bridged [--calibration f] [--connector NAME] [--windowed]\n       [--socket URL] [--y-term tilt|raw] [--no-blend]");
                 std::process::exit(2);
             }
         }
@@ -98,7 +108,12 @@ fn main() {
             1,
             1,
             &[0, 0, 0, 255],
-            push_constants(&derived, &blank_layout),
+            {
+                let mut pc = push_constants(&derived, &blank_layout);
+                if y_term_raw { pc.flags |= 16; }
+                if no_blend { pc.flags |= 32; }
+                pc
+            },
         )
         .expect("vulkan init")
     };
@@ -119,6 +134,9 @@ fn main() {
     // Wait for the socket to actually bind before claiming to listen -
     // the bind can fail (a stale Bridge still holding it is the common
     // case) and a premature banner sends you hunting the wrong bug.
+    let mut shader_flags = 0u32;
+    if y_term_raw { shader_flags |= 16; }
+    if no_blend { shader_flags |= 32; }
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     {
         let slot = slot.clone();
@@ -126,7 +144,7 @@ fn main() {
         let derived = derived;
         let url_thread = url.clone();
         std::thread::spawn(move || {
-            serve(&url_thread, slot, pipe_w, reply_template, derived, ready_tx);
+            serve(&url_thread, slot, pipe_w, reply_template, derived, shader_flags, ready_tx);
         });
     }
     match ready_rx.recv() {
@@ -238,6 +256,7 @@ fn serve(
     pipe_w: i32,
     reply_template: serde_json::Value,
     derived: lkg_core::Derived,
+    shader_flags: u32,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     let socket = match nng::Socket::new(nng::Protocol::Rep0) {
@@ -261,7 +280,7 @@ fn serve(
                 continue;
             }
         };
-        let reply = handle(&msg, &slot, pipe_w, &reply_template, &derived).unwrap_or_else(|e| {
+        let reply = handle(&msg, &slot, pipe_w, &reply_template, &derived, shader_flags).unwrap_or_else(|e| {
             eprintln!("bad request: {e}");
             ok.clone()
         });
@@ -279,6 +298,7 @@ fn handle(
     pipe_w: i32,
     reply_template: &serde_json::Value,
     derived: &lkg_core::Derived,
+    shader_flags: u32,
 ) -> Result<Vec<u8>, String> {
     use ciborium::Value;
     let msg: Value = ciborium::from_reader(raw).map_err(|e| format!("cbor: {e}"))?;
@@ -336,6 +356,7 @@ fn handle(
             if invert != 0 {
                 pc.flags ^= 1; // toggle invView
             }
+            pc.flags |= shader_flags;
             println!("show: {bw}x{bh} quilt, {vx}x{vy} = {} views", vx * vy);
             *slot.lock().unwrap() = Some(Job { width: bw, height: bh, rgba, pc });
             unsafe { libc::write(pipe_w, [1u8].as_ptr() as *const _, 1) };

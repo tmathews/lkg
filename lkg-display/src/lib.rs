@@ -241,6 +241,8 @@ pub struct Pc {
     pub pitch: f32,
     pub subp: f32,
     pub center: f32,
+    /// Raw calibration slope; used when the caller selects the raw y-term.
+    pub slope: f32,
     /// 1 invView | 2 flipX | 4 flipY | 8 flipSubp
     pub flags: u32,
     pub cols: u32,
@@ -261,6 +263,7 @@ pub fn push_constants(d: &lkg_core::Derived, l: &QuiltLayout) -> Pc {
         pitch: d.pitch as f32,
         subp: d.subp as f32,
         center: d.center as f32,
+        slope: d.slope as f32,
         flags,
         cols: l.columns,
         rows: l.rows,

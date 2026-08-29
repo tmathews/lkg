@@ -109,6 +109,7 @@ impl Calibration {
         let (ri, bi) = if self.flip_subp != 0.0 { (2, 0) } else { (0, 2) };
         Derived {
             tilt,
+            slope: self.slope,
             pitch,
             subp,
             center: self.center,
@@ -129,6 +130,8 @@ impl Calibration {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Derived {
     pub tilt: f64,
+    /// The raw calibration slope, kept for [`crate::lenticular::YTerm`].
+    pub slope: f64,
     pub pitch: f64,
     /// One RGB subpixel's step along x, already scaled by `pitch`.
     pub subp: f64,
