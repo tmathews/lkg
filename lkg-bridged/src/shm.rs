@@ -94,11 +94,14 @@ impl Header {
 }
 
 /// Resolve a client-supplied stream name to a filesystem path. Bare names
-/// go under /dev/shm; absolute paths must already be there. Anything that
-/// could walk elsewhere is rejected - the socket is same-user IPC, but a
-/// path is still not something to take verbatim.
+/// go under /dev/shm; absolute paths must be under /dev/shm or /tmp (the
+/// latter because sandboxed clients - Blender's flatpak shares /tmp but
+/// gets a private /dev/shm - and /tmp is tmpfs on the systems we care
+/// about anyway). Anything that could walk elsewhere is rejected - the
+/// socket is same-user IPC, but a path is still not something to take
+/// verbatim.
 pub fn resolve_path(name: &str) -> Result<String, String> {
-    if let Some(rest) = name.strip_prefix("/dev/shm/") {
+    if let Some(rest) = name.strip_prefix("/dev/shm/").or_else(|| name.strip_prefix("/tmp/")) {
         resolve_path(rest).map(|_| name.to_string())
     } else if !name.is_empty()
         && name
@@ -360,8 +363,11 @@ mod tests {
     fn path_rules() {
         assert_eq!(resolve_path("a-b.c_1").unwrap(), "/dev/shm/a-b.c_1");
         assert_eq!(resolve_path("/dev/shm/ok").unwrap(), "/dev/shm/ok");
+        assert_eq!(resolve_path("/tmp/lkg-quilt-1").unwrap(), "/tmp/lkg-quilt-1");
         assert!(resolve_path("../etc/passwd").is_err());
         assert!(resolve_path("/dev/shm/../etc").is_err());
+        assert!(resolve_path("/tmp/../etc/passwd").is_err());
+        assert!(resolve_path("/tmp/a/b").is_err());
         assert!(resolve_path("/etc/passwd").is_err());
         assert!(resolve_path(".hidden").is_err());
         assert!(resolve_path("").is_err());
