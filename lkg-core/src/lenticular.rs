@@ -27,7 +27,7 @@
 //!
 //! Note `1.0 - mod(...)` is unconditional there; Bridge folds `invView`
 //! into the uniforms it uploads rather than branching in the shader.
-//! Measured against Bridge's real Go output (`bridge-reference-4x4.png`),
+//! Measured against Bridge's real Go output (`testdata/bridge-reference-4x4.png`),
 //! that fold nets out to **no reflection at all**: reflecting z for
 //! invView=1 reverses the physical view progression (every center offset of
 //! the reflected family stays at the ~21-MAE zero-overlap plateau), while
@@ -44,7 +44,7 @@ use crate::quilt::Quilt;
 ///
 /// Applied as `z -= INV_VIEW_PHASE` (equivalently `center + 75/256`).
 /// Fitted by sweeping center offsets of the forward (non-reflected) mapping
-/// against `bridge-reference-4x4.png`: minimum at 75/256 (MAE 9.90; broad
+/// against `testdata/bridge-reference-4x4.png`: minimum at 75/256 (MAE 9.90; broad
 /// minimum over 74..77/256; one view of a 4x4 quilt is 16/256). A constant
 /// phase only sets where the view sequence wraps inside the cone - get it
 /// wrong and the wrap snap sits off-axis instead of at the cone edge - and
@@ -105,7 +105,7 @@ pub fn composite_rgba_with(d: &Derived, quilt: &Quilt, opt: &Options, out: &mut 
         // v = 0 at the bottom - the M0-validated convention. Bridge's own
         // shader phrases the same geometry top-origin with its own
         // precomputed uniforms; transplanting its lines into this
-        // convention mirrors the stripe diagonal (lkg-m0 stripe catches
+        // convention mirrors the stripe diagonal (lkg-verify stripe catches
         // that; a still-image MAE does not).
         let mut v = 1.0 - (y as f64 + 0.5) / h as f64;
         if d.flip_y {

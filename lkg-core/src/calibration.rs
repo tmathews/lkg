@@ -254,7 +254,7 @@ pub fn from_edid(
 /// The calibration this crate was developed against, as dumped from Bridge
 /// 2.6.3 for a Looking Glass Go. Last-resort fallback when no panel is
 /// present or its model is not in the [`from_edid`] table.
-pub const DEFAULT_CALIBRATION: &str = include_str!("../testdata-go-calibration.json");
+pub const DEFAULT_CALIBRATION: &str = include_str!("../data/go-calibration.json");
 
 /// Which of the three sources a [`resolve_calibration`] result came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

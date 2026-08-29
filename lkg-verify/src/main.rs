@@ -1,4 +1,9 @@
-//! Milestone 0: prove the lenticular math with no graphics stack.
+//! The CPU reference compositor, and the measurements that keep it honest.
+//!
+//! Everything here runs without a graphics stack: `composite` is the
+//! ground truth the GPU renderers are diffed against, and the analysis
+//! subcommands are what resolved the shader ambiguities against real
+//! Bridge captures in the first place.
 //!
 //! Subcommands:
 //!   quilt <out.png> <cols> <rows>          generate a parallax test quilt
@@ -7,7 +12,8 @@
 //!
 //! The output of `composite` is compared against what Looking Glass Bridge
 //! renders for the same quilt - when the stripe structure matches, the math
-//! is right and everything downstream is plumbing.
+//! is right and everything downstream is plumbing. `testdata/` holds that
+//! comparison pair: `testquilt-4x4.png` in, `bridge-reference-4x4.png` out.
 
 use lkg_core::{composite_rgba, Calibration, Quilt, QuiltLayout};
 use std::fs::File;
@@ -18,14 +24,14 @@ const VIEW_H: u32 = 512;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: lkg-m0 quilt <out.png> <cols> <rows>\n       \
-                 lkg-m0 composite <cal.json> <quilt.png> <cols> <rows> <out.png>\n       \
-                 lkg-m0 diff <a.png> <b.png> <diff.png>\n       \
-                 lkg-m0 tone <a.png> <b.png>\n       \
-                 lkg-m0 sweep <cal.json> <quilt.png> <cols> <rows> <bridge-capture.png>\n       \
-                 lkg-m0 period <image.png>\n       \
-                 lkg-m0 stripe <image.png>\n       \
-                 lkg-m0 cycles <image.png>";
+    let usage = "usage: lkg-verify quilt <out.png> <cols> <rows>\n       \
+                 lkg-verify composite <cal.json> <quilt.png> <cols> <rows> <out.png>\n       \
+                 lkg-verify diff <a.png> <b.png> <diff.png>\n       \
+                 lkg-verify tone <a.png> <b.png>\n       \
+                 lkg-verify sweep <cal.json> <quilt.png> <cols> <rows> <bridge-capture.png>\n       \
+                 lkg-verify period <image.png>\n       \
+                 lkg-verify stripe <image.png>\n       \
+                 lkg-verify cycles <image.png>";
     match args.get(1).map(String::as_str) {
         Some("quilt") if args.len() == 5 => {
             let (out, cols, rows) = (&args[2], parse(&args[3]), parse(&args[4]));

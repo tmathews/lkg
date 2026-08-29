@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["lkg-core", "lkg-m0", "lkg-display", "lkg-bridged", "lkg-cube"]
+members = ["lkg-core", "lkg-verify", "lkg-display", "lkg-bridged", "lkg-cube"]
 
 [workspace.package]
 edition = "2021"

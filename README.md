@@ -6,10 +6,11 @@ wire protocol, in Rust.
 
 - `lkg-core` - calibration parsing + derivation, quilt geometry, lenticular
   math. No GPU or Wayland dependencies.
-- `lkg-m0` - milestone-0 harness: CPU lenticular compositor validated against
-  Looking Glass Bridge 2.6.3's own output (`quilt` / `composite` / `diff` /
-  `tone` subcommands).
-
+- `lkg-verify` - the CPU reference compositor and the image forensics that
+  validated it against Looking Glass Bridge 2.6.3's own output: `quilt` /
+  `composite` to produce a frame, `diff` / `tone` / `sweep` / `period` /
+  `stripe` / `cycles` to measure one. No GPU. `testdata/` holds the
+  comparison pair everything was checked against.
 - `lkg-display` - fullscreen wayland-client + ash Vulkan renderer; on-panel
   output is pixel-identical to the CPU reference (MAE 0.007).
 - `lkg-bridged` - drop-in Bridge replacement: NNG/CBOR server on Bridge's
@@ -46,11 +47,17 @@ software is needed to bootstrap a machine:
 Everything else (DPI, viewCone, flips) is per-model, not per-unit, and comes
 from a small table keyed on resolution in `lkg-core::calibration`.
 
-Found by `LD_PRELOAD`ing `hidspy.c` over Bridge and logging its hidapi
+Found by `LD_PRELOAD`ing `tools/hidspy.c` over Bridge and logging its hidapi
 traffic: Bridge only ever asks the panel for a firmware version
 (`{"cmd":"VERG","rid":1}` over a 3-byte HID header), never for calibration.
 Verified field-by-field: what `lkg-bridged` serves from the EDID matches
 Bridge's own calibration exactly, all 15 fields.
+
+The shim is kept as the provenance for the claims above, not because
+anything still needs it:
+
+    cc -shared -fPIC -o /tmp/hidspy.so tools/hidspy.c -ldl
+    HIDSPY_LOG=/tmp/hidspy.log LD_PRELOAD=/tmp/hidspy.so <bridge-binary>
 
 ## HID protocol (informational)
 
