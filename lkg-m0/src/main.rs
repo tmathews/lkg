@@ -24,7 +24,8 @@ fn main() {
                  lkg-m0 tone <a.png> <b.png>\n       \
                  lkg-m0 sweep <cal.json> <quilt.png> <cols> <rows> <bridge-capture.png>\n       \
                  lkg-m0 period <image.png>\n       \
-                 lkg-m0 stripe <image.png>";
+                 lkg-m0 stripe <image.png>\n       \
+                 lkg-m0 cycles <image.png>";
     match args.get(1).map(String::as_str) {
         Some("quilt") if args.len() == 5 => {
             let (out, cols, rows) = (&args[2], parse(&args[3]), parse(&args[4]));
@@ -172,6 +173,42 @@ fn main() {
                     }
                 }
                 println!("  dy={dy:2}: stripes drift {} px  (lag {:+})", best.0.abs(), best.0);
+            }
+        }
+        // Recover the number of quilt-view cycles across the panel width
+        // from a rendered frame, per RGB channel. The test quilt's tick
+        // band puts each view's marker at a known x, so the interwoven
+        // output has one bright blip per (view, screen-cycle); counting the
+        // dominant horizontal frequency of a mid-band row is a direct read
+        // of the view-progression rate that stereo depends on.
+        Some("cycles") if args.len() == 3 => {
+            let (w, h, img) = read_png(&args[2]);
+            // Row inside the tick band: bottom ~46..24 px of each view maps
+            // to the top image rows for view 0 (bottom-left tile). Sample a
+            // band near the panel bottom where ticks are dense.
+            let row = (h as f64 * 0.90) as usize;
+            for (ci, cname) in ["R", "G", "B"].iter().enumerate() {
+                let line: Vec<f64> = (0..w as usize)
+                    .map(|x| img[(row * w as usize + x) * 4 + ci] as f64)
+                    .collect();
+                let mean = line.iter().sum::<f64>() / line.len() as f64;
+                let centered: Vec<f64> = line.iter().map(|v| v - mean).collect();
+                // Dominant spatial frequency by brute DFT over plausible k.
+                let mut best = (0.0f64, f64::MIN);
+                for k100 in 50..=8000 {
+                    let k = k100 as f64 / 100.0; // cycles across the width
+                    let (mut re, mut im) = (0.0, 0.0);
+                    for (x, &c) in centered.iter().enumerate() {
+                        let ph = -2.0 * std::f64::consts::PI * k * x as f64 / w as f64;
+                        re += c * ph.cos();
+                        im += c * ph.sin();
+                    }
+                    let mag = re * re + im * im;
+                    if mag > best.1 {
+                        best = (k, mag);
+                    }
+                }
+                println!("  {cname}: {:.2} cycles across width", best.0);
             }
         }
         Some("tone") if args.len() == 4 => {
